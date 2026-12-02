@@ -102,10 +102,12 @@ def _manifest_files(manifest: object, directory: Path) -> list[tuple[str, Path]]
     for entry in quiz:
         if not isinstance(entry, dict):
             raise UploadError("local", "Cada segmento de quiz debe ser un objeto.")
-        quiz_key = _safe_key(entry.get("r2_key"))
         tag = entry.get("tag")
         if not isinstance(tag, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", tag):
             raise UploadError("local", "Etiqueta de quiz no valida.")
+        if "r2_key" not in entry:
+            continue
+        quiz_key = _safe_key(entry.get("r2_key"))
         relative = f"quiz/{tag.lower()}.mp3"
         if quiz_key != f"{prefix}/{relative}":
             raise UploadError("local", "Clave de quiz incompatible con su etiqueta o version.")

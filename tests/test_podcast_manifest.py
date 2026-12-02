@@ -48,25 +48,23 @@ class ChapterManifestTests(unittest.TestCase):
         self.generated["request_hash"] = request_hash(self.generated)
         self.blocks = [
             {"order": 1, "title": "Introduction", "script": self.source.name, "start_sec": 0, "end_sec": 0.3333333333333333},
-            {"order": 2, "title": "End", "script": self.source.name, "start_sec": 0.5, "end_sec": 1.0},
+            {"order": 2, "title": "End", "script": self.source.name, "start_sec": 0.5, "end_sec": 0.7},
         ]
         texts = {
             "PREGUNTAS": "Questions.",
             "PREGUNTA_1": "Which one? A. First. B. Second. D. Fourth.",
             "OPCION_CORRECTA_1": "B",
             "RESPUESTA_1": "B is the second.",
-            "INCORRECTO": "Incorrect.",
-            "CORRECTO": "Correct.",
-            "ESPERA_1": "Still waiting.",
-            "ESPERA_2": "Your answer?",
             "FIN_PREGUNTAS": "End.",
         }
         self.quiz_blocks = [{"tag": tag, "text": text} for tag, text in texts.items()]
 
     def build(self):
+        quiz = quiz_metadata(self.quiz_blocks)
+        quiz[1].update(start_sec=0.8, end_sec=1.0)
         return build_chapter_manifest(
             podcast="demo", language="fr", chapter=2, version=3, title="Test",
-            mp3_path=self.mp3, blocks=copy.deepcopy(self.blocks), quiz=quiz_metadata(self.quiz_blocks),
+            mp3_path=self.mp3, blocks=copy.deepcopy(self.blocks), quiz=quiz,
             generated=self.generated,
         )
 
@@ -79,7 +77,8 @@ class ChapterManifestTests(unittest.TestCase):
         self.assertEqual(manifest["audio"]["r2_key"], "demo/fr/ch02/v3/ch02.mp3")
         self.assertEqual([block["order"] for block in manifest["blocks"]], [1, 2])
         self.assertEqual(manifest["blocks"][0]["end_sec"], 0.3333333333333333)
-        self.assertTrue(all(entry["r2_key"].startswith("demo/fr/ch02/v3/quiz/") for entry in manifest["quiz"]))
+        self.assertTrue(all("r2_key" not in entry for entry in manifest["quiz"]))
+        self.assertEqual((manifest["quiz"][1]["start_sec"], manifest["quiz"][1]["end_sec"]), (0.8, 1.0))
         self.assertEqual(manifest["quiz"][1]["option_letters"], ["A", "B", "D"])
         self.assertEqual(manifest["quiz"][2]["correct_option"], "B")
         self.assertTrue(manifest["generated"]["date"].endswith("Z"))
@@ -153,8 +152,15 @@ class ChapterManifestTests(unittest.TestCase):
             validate_chapter_manifest(manifest)
         manifest = self.build()
         manifest["quiz"][0]["r2_key"] = "demo/fr/ch02/quiz/preguntas.mp3"
-        with self.assertRaisesRegex(ValueError, "Ruta de quiz"):
+        with self.assertRaisesRegex(ValueError, "MP3 separados"):
             validate_chapter_manifest(manifest)
+
+    def test_question_times_must_be_finite_ordered_and_within_audio(self):
+        for changes in ({"start_sec": 0.6}, {"end_sec": 2}, {"start_sec": float("nan")}, {"end_sec": 0.8}):
+            manifest = self.build()
+            manifest["quiz"][1].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_chapter_manifest(manifest)
 
     def test_quiz_requires_readable_options_and_single_valid_correct_letter(self):
         for text in (
@@ -179,6 +185,10 @@ class ChapterManifestTests(unittest.TestCase):
             quiz_metadata(blocks)
         with self.assertRaisesRegex(ValueError, "incompleto"):
             quiz_metadata(self.quiz_blocks[:-1])
+        blocks = copy.deepcopy(self.quiz_blocks)
+        blocks[2], blocks[3] = blocks[3], blocks[2]
+        with self.assertRaisesRegex(ValueError, "seguida"):
+            quiz_metadata(blocks)
 
     def test_invalid_audio_is_not_accepted_as_an_mp3(self):
         self.mp3.write_bytes(b"not an mp3")

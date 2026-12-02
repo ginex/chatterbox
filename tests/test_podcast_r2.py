@@ -161,6 +161,16 @@ class R2ManifestTests(unittest.TestCase):
         self.assertTrue(result.ready)
         self.assertEqual(len(result.uploaded), 9)
 
+    def test_embedded_quiz_metadata_uploads_only_chapter_audio(self):
+        self.manifest["quiz"] = [
+            {"tag": "PREGUNTA_1", "start_sec": 12, "end_sec": 18, "option_letters": ["A", "B"]},
+            {"tag": "OPCION_CORRECTA_1", "correct_option": "B"},
+            {"tag": "RESPUESTA_1"},
+        ]
+        result = self.upload()
+        self.assertTrue(result.ready)
+        self.assertEqual(result.uploaded, [self.key])
+
     def test_all_local_validation_finishes_before_any_network_call(self):
         self.add_quiz()
         original = copy.deepcopy(self.manifest)
@@ -190,7 +200,7 @@ class R2ManifestTests(unittest.TestCase):
                 self.assertTrue(result.errors)
                 self.assertEqual(self.store.calls, [])
         self.manifest = original
-        (self.directory / "quiz" / "fin_capitulo.mp3").unlink()
+        (self.directory / "quiz" / "fin_preguntas.mp3").unlink()
         result = self.upload()
         self.assertFalse(result.ready)
         self.assertEqual(self.store.calls, [])

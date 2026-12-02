@@ -28,7 +28,7 @@ def load_audio_helpers():
     functions = {
         "parse_podcast_blocks", "split_podcast_blocks", "podcast_block_filename",
         "podcast_background_filename", "podcast_transition_filename",
-        "required_podcast_assets", "mix_podcast_blocks", "export_quiz_audio",
+        "required_podcast_assets", "mix_podcast_blocks",
         "synthesize_script", "generate_tts_audio", "list_script_files",
         "parse_script_name", "group_chapter_scripts", "read_script_file",
         "humanize_slug", "clean_title", "script_block_title", "move_to_processed",
@@ -69,10 +69,6 @@ SCRIPT = """[NOMBRE_PODCAST] Podcast
 [PREGUNTA_12] Another question? A) First. C) Third.
 [OPCION_CORRECTA_12] C
 [RESPUESTA_12] Explanation twelve
-[INCORRECTO] Try again
-[CORRECTO] Well done
-[ESPERA_1] Still waiting
-[ESPERA_2] Answer now
 [CONTINUAR] Let us continue
 [FIN_PREGUNTAS] The end
 """
@@ -90,7 +86,7 @@ class PodcastQuizTests(unittest.TestCase):
         theory, quiz = self.app["split_podcast_blocks"](blocks)
         self.assertEqual(len(theory), 5)
         self.assertEqual(theory[-1]["text"], "goodbye")
-        self.assertEqual(len(quiz), 13)
+        self.assertEqual(len(quiz), 9)
         self.assertEqual(quiz[2]["text"], "a")
         self.assertEqual(quiz[4]["tag"], "PREGUNTA_12")
         self.assertEqual(quiz[-2]["tag"], "CONTINUAR")
@@ -106,6 +102,14 @@ class PodcastQuizTests(unittest.TestCase):
         ):
             with self.subTest(script=script), self.assertRaises(ValueError):
                 self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](script))
+
+    def test_removed_quiz_tags_are_rejected_not_spoken(self):
+        blocks = self.app["parse_podcast_blocks"](SCRIPT.replace(
+            "[FIN_PREGUNTAS]", "[INCORRECTO] Obsolete [FIN_PREGUNTAS]",
+        ))
+        _, quiz = self.app["split_podcast_blocks"](blocks)
+        with self.assertRaisesRegex(ValueError, "INCORRECTO"):
+            podcast_manifest.quiz_metadata(quiz)
 
     def test_mixer_repeats_final_transition_jingle_after_speech(self):
         blocks = self.app["parse_podcast_blocks"]("[SECCION] Theory [FINAL] Goodbye")
@@ -145,7 +149,48 @@ class PodcastQuizTests(unittest.TestCase):
         self.app["torch"].zeros.assert_called_once_with(2, 1)
         self.assertEqual(ranges_with_gap, [(0, 10), (13, 29)])
 
-    def test_synthesis_routes_only_theory_to_mixer_and_keeps_quiz_voice(self):
+    def test_quiz_silence_is_exact_and_question_ranges_exclude_it(self):
+        class Audio:
+            def __init__(self, values):
+                self.values = values
+                self.shape = (2, len(values))
+
+        blocks = self.app["parse_podcast_blocks"](
+            "[FINAL] Bye [PREGUNTAS] Intro [PREGUNTA_1] Q1 "
+            "[RESPUESTA_1] A1 [PREGUNTA_2] Q2 [RESPUESTA_2] A2 [FIN_PREGUNTAS] End"
+        )
+        audio_by_name = {
+            f"{index}.wav": Audio([index + 1] * 2) for index in range(len(blocks))
+        }
+        audio_by_name["jingle2.wav"] = Audio([9] * 3)
+        saved = {}
+        self.app.update({
+            "PODCAST_MUSIC_DIR": self.root,
+            "as_stereo": lambda audio: audio,
+            "load_audio": lambda path, sr: audio_by_name[path.name],
+            "podcast_background_filename": lambda block: None,
+            "podcast_transition_filename": lambda current, next_block: None,
+            "torch": SimpleNamespace(
+                zeros=lambda channels, count: Audio([0] * count),
+                cat=lambda parts, dim: Audio([sample for part in parts for sample in part.values]),
+            ),
+            "ta": SimpleNamespace(save=lambda path, audio, sr: (saved.update(audio=audio), Path(path).touch())),
+        })
+        ranges = self.app["mix_podcast_blocks"](
+            blocks, [self.root / f"{index}.wav" for index in range(len(blocks))],
+            self.root / "combined.wav", 4, gap_sec=0.5,
+        )
+        samples = saved["audio"].values
+        self.assertEqual(ranges[0], (0, 5))
+        self.assertEqual(samples[:5], [1, 1, 9, 9, 9])
+        for question_index in (2, 4):
+            start, end = ranges[question_index]
+            answer_start, _ = ranges[question_index + 1]
+            self.assertEqual(samples[start:end], [question_index + 1] * 2)
+            self.assertEqual(answer_start - end, 20)
+            self.assertEqual(samples[end:answer_start], [0] * 20)
+
+    def test_synthesis_mixes_quiz_without_speaking_correct_options(self):
         self.app.update({
             "CACHE_DIR": self.root,
             "LANGUAGE_MODELS": {"es": {"key": "es-es"}},
@@ -166,19 +211,18 @@ class PodcastQuizTests(unittest.TestCase):
         synthesize = self.app["synthesize_script"]
         combined = synthesize(SCRIPT, "es", remember_request=False)
         mixed_blocks, mixed_paths, *_ = self.app["mix_podcast_blocks"].call_args.args
-        self.assertEqual([block["tag"] for block in mixed_blocks], list(self.app["PODCAST_BLOCK_TAGS"]))
-        self.assertEqual(len(mixed_paths), 5)
+        self.assertEqual(len(mixed_paths), 12)
+        self.assertEqual([block["tag"] for block in mixed_blocks][-7:], [
+            "PREGUNTAS", "PREGUNTA_1", "RESPUESTA_1", "PREGUNTA_12",
+            "RESPUESTA_12", "CONTINUAR", "FIN_PREGUNTAS",
+        ])
         manifest = self.app["load_json"](combined.parent / "manifest.json")
         self.assertEqual(len(manifest["segments_sec"]), 5)
-        self.assertEqual(len(manifest["quiz_outputs"]), 13)
-        self.assertTrue(all(Path(output["path"]).is_file() for output in manifest["quiz_outputs"]))
-        self.assertEqual(self.app["get_or_load_model"].return_value.generate.call_count, 18)
-        # A missing quiz WAV must prevent recovery of a supposedly complete job.
-        Path(manifest["quiz_outputs"][0]["path"]).unlink()
-        self.app["ta"].load = Mock(return_value=(None, 24000))
+        self.assertEqual(manifest["quiz_segments_sec"]["PREGUNTA_1"], [6 / 24000, 7 / 24000])
+        self.assertEqual(self.app["get_or_load_model"].return_value.generate.call_count, 12)
+        self.assertFalse(any(call.args[0] in ("A", "C") for call in self.app["get_or_load_model"].return_value.generate.call_args_list))
         synthesize(SCRIPT, "es", remember_request=False)
-        self.assertTrue(Path(manifest["quiz_outputs"][0]["path"]).is_file())
-        self.assertEqual(self.app["mix_podcast_blocks"].call_count, 2)
+        self.assertEqual(self.app["mix_podcast_blocks"].call_count, 1)
 
     def configure_publisher(self):
         scripts_dir = self.root / "scripts"
@@ -196,7 +240,7 @@ class PodcastQuizTests(unittest.TestCase):
             "required_podcast_assets": Mock(return_value=set()),
         })
         metadata_reader = patch.object(podcast_manifest, "mp3_metadata", side_effect=lambda path: {
-            "duration_sec": 50.24, "bitrate_kbps": 192.0,
+            "duration_sec": 100.24, "bitrate_kbps": 192.0,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         })
         self.app["mp3_metadata"] = metadata_reader.start()
@@ -206,16 +250,11 @@ class PodcastQuizTests(unittest.TestCase):
             job_dir = self.root / "job"
             job_dir.mkdir(exist_ok=True)
             combined = job_dir / "combined.wav"
-            combined.write_bytes(b"theory")
+            combined.write_bytes(b"chapter")
             theory, quiz = self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](text))
-            outputs = []
-            for block in quiz:
-                wav = job_dir / f"{block['tag']}.wav"
-                wav.write_bytes(str(block["text"]).encode())
-                outputs.append({"tag": block["tag"], "path": str(wav)})
             self.app["save_json"](job_dir / "manifest.json", {
                 "segments_sec": [[index * 10, (index + 1) * 10] for index in range(len(theory))],
-                "quiz_outputs": outputs,
+                "quiz_segments_sec": {"PREGUNTA_1": [55, 60], "PREGUNTA_12": [70, 75]},
             })
             return combined
 
@@ -229,8 +268,8 @@ class PodcastQuizTests(unittest.TestCase):
         _, result = publish("", str(scripts_dir), None, "es")
         chapter_dir = self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1"
         metadata = self.app["load_json"](chapter_dir / "ch01.json")
-        self.assertEqual(len(result.splitlines()), 14)
-        self.assertEqual(len(metadata["quiz"]), 13)
+        self.assertEqual(len(result.splitlines()), 1)
+        self.assertEqual(len(metadata["quiz"]), 9)
         self.assertEqual(metadata["schema_version"], 1)
         self.assertEqual([block["order"] for block in metadata["blocks"]], [1, 2, 3])
         self.assertEqual(metadata["blocks"][0]["title"], "Intro")
@@ -238,16 +277,14 @@ class PodcastQuizTests(unittest.TestCase):
             (metadata["blocks"][0]["start_sec"], metadata["blocks"][0]["end_sec"]), (0, 30),
         )
         self.assertEqual(metadata["blocks"][1]["title"], "Theory")
-        self.assertEqual(metadata["audio"]["duration_sec"], 50.24)
+        self.assertEqual(metadata["audio"]["duration_sec"], 100.24)
         self.assertEqual(len(metadata["generated"]["scripts_hash"]), 64)
         self.assertEqual(metadata["generated"]["voice"], podcast_manifest.reference_voice_id(str(self.root / "voice.wav")))
         self.assertEqual(metadata["quiz"][1]["option_letters"], ["A", "B"])
         self.assertEqual(metadata["quiz"][2]["correct_option"], "A")
-        for entry in metadata["quiz"]:
-            self.assertTrue((self.app["PUBLISH_DIR"] / entry["r2_key"]).is_file())
-            self.assertEqual(Path(entry["r2_key"]).stem, entry["tag"].lower())
-        self.assertEqual((chapter_dir / "quiz" / "opcion_correcta_1.mp3").read_bytes(), b"A")
-        self.assertEqual((chapter_dir / "quiz" / "fin_preguntas.mp3").read_bytes(), b"The end")
+        self.assertEqual((metadata["quiz"][1]["start_sec"], metadata["quiz"][1]["end_sec"]), (55, 60))
+        self.assertEqual((metadata["quiz"][4]["start_sec"], metadata["quiz"][4]["end_sec"]), (70, 75))
+        self.assertFalse((chapter_dir / "quiz").exists())
         processed = scripts_dir / "processed" / "demo" / "es" / "ch01" / "v1" / script.name
         self.assertTrue(processed.is_file())
         self.assertFalse((self.root / "job").exists())
@@ -257,23 +294,19 @@ class PodcastQuizTests(unittest.TestCase):
         self.assertEqual(self.app["synthesize_script"].call_count, 1)
 
         processed.replace(script)
-        (chapter_dir / "quiz" / "pregunta_12.mp3").unlink()
+        (chapter_dir / "ch01.mp3").unlink()
         with self.assertRaisesRegex(ValueError, "Selecciona una version nueva"):
             publish("", str(scripts_dir), None, "es")
         self.assertEqual(self.app["synthesize_script"].call_count, 1)
         publish("", str(scripts_dir), None, "es", version_input=2)
         self.assertEqual(self.app["synthesize_script"].call_count, 2)
-        self.assertTrue((chapter_dir.parent / "v2" / "quiz" / "pregunta_12.mp3").is_file())
-        self.assertFalse((chapter_dir / "quiz" / "pregunta_12.mp3").exists())
+        self.assertTrue((chapter_dir.parent / "v2" / "ch01.mp3").is_file())
+        self.assertFalse((chapter_dir / "ch01.mp3").exists())
 
     def test_export_failure_keeps_scripts_and_cached_audio_for_retry(self):
         scripts_dir, script = self.configure_publisher()
-        encoder = self.app["convert_wav_to_mp3"].side_effect
-
         def fail_on_quiz(wav, mp3):
-            if mp3.parent.name == "quiz":
-                raise OSError("Encoder failed")
-            return encoder(wav, mp3)
+            raise OSError("Encoder failed")
 
         self.app["convert_wav_to_mp3"].side_effect = fail_on_quiz
         with self.assertRaisesRegex(OSError, "Encoder failed"):
@@ -296,15 +329,14 @@ class PodcastQuizTests(unittest.TestCase):
         self.assertEqual(metadata["blocks"][0]["end_sec"], 30)
         self.assertEqual(metadata["blocks"][-1]["start_sec"], 40)
         self.assertEqual(metadata["blocks"][-1]["end_sec"], 50)
-        self.assertEqual(len(metadata["quiz"]), 13)
+        self.assertEqual(len(metadata["quiz"]), 9)
 
-    def test_text_mode_exports_quiz_but_preserves_theory_wav(self):
+    def test_text_mode_returns_combined_wav_and_single_mp3(self):
         self.configure_publisher()
         combined, result = self.app["generate_tts_audio"](SCRIPT, "", None, "es")
-        self.assertEqual(Path(combined).read_bytes(), b"theory")
-        outputs = [Path(path) for path in result.splitlines()]
-        self.assertEqual(len(outputs), 13)
-        self.assertTrue(all(path.parent == Path(combined).parent / "quiz" for path in outputs))
+        self.assertEqual(Path(combined).read_bytes(), b"chapter")
+        self.assertEqual(Path(result).read_bytes(), b"chapter")
+        self.assertEqual(Path(result).name, "combined.mp3")
         self.assertTrue((Path(combined).parent / "manifest.json").is_file())
 
     def test_changed_voice_or_settings_cannot_overwrite_same_version(self):

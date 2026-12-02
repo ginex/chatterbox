@@ -70,7 +70,7 @@ def chapter_prefix(podcast: str, language: str, chapter: int, version: int) -> s
 
 
 def quiz_question_numbers(tags: set[str]) -> set[str]:
-    shared = {"PREGUNTAS", "INCORRECTO", "CORRECTO", "ESPERA_1", "ESPERA_2", "FIN_PREGUNTAS"}
+    shared = {"PREGUNTAS", "FIN_PREGUNTAS"}
     tags = tags - {"CONTINUAR"}  # opcional
     questions = {
         tag.removeprefix("PREGUNTA_")
@@ -96,6 +96,13 @@ def quiz_metadata(blocks: list[dict]) -> list[dict]:
     if len(by_tag) != len(blocks) or any(not text for text in by_tag.values()):
         raise ValueError("Las etiquetas de quiz deben ser unicas y tener texto.")
     questions = quiz_question_numbers(set(by_tag))
+    tags = list(by_tag)
+    if tags[0] != "PREGUNTAS" or tags[-1] != "FIN_PREGUNTAS":
+        raise ValueError("El quiz debe empezar con PREGUNTAS y terminar con FIN_PREGUNTAS.")
+    for number in questions:
+        index = tags.index(f"PREGUNTA_{number}")
+        if tags[index + 1:index + 3] != [f"OPCION_CORRECTA_{number}", f"RESPUESTA_{number}"]:
+            raise ValueError(f"PREGUNTA_{number} debe ir seguida de su opcion correcta y respuesta.")
     metadata = {tag: {"tag": tag} for tag in by_tag}
     option_pattern = re.compile(r"(?<!\w)(?:\(([A-Za-z])\)|([A-Za-z])[.):])\s+")
     for number in questions:
@@ -214,9 +221,16 @@ def validate_chapter_manifest(manifest: dict) -> None:
     by_tag = {entry["tag"]: entry for entry in quiz}
     for entry in quiz:
         tag = entry["tag"]
-        if entry["r2_key"] != f"{prefix}/quiz/{tag.lower()}.mp3":
-            raise ValueError(f"Ruta de quiz no valida: {tag}.")
+        if "r2_key" in entry:
+            raise ValueError(f"El quiz no debe incluir MP3 separados: {tag}.")
         if re.fullmatch(r"PREGUNTA_[1-9]\d*", tag):
+            require_fields(entry, ("start_sec", "end_sec"), tag)
+            start, end = entry["start_sec"], entry["end_sec"]
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in (start, end)):
+                raise ValueError(f"Los tiempos de {tag} deben ser numeros finitos.")
+            if not previous_end <= start < end <= audio["duration_sec"]:
+                raise ValueError(f"Tiempos invalidos o desordenados en {tag}.")
+            previous_end = end
             letters = entry.get("option_letters", [])
             if len(letters) < 2 or len(set(letters)) != len(letters) or any(not re.fullmatch("[A-Z]", letter) for letter in letters):
                 raise ValueError(f"option_letters no valido: {tag}.")
@@ -238,10 +252,7 @@ def build_chapter_manifest(
         "title": title,
         "audio": {"r2_key": f"{prefix}/ch{chapter:02d}.mp3", **mp3_metadata(mp3_path)},
         "blocks": sorted(blocks, key=lambda block: block["order"]),
-        "quiz": [
-            {**entry, "r2_key": f"{prefix}/quiz/{entry['tag'].lower()}.mp3"}
-            for entry in quiz
-        ],
+        "quiz": quiz,
         "generated": {**generated, "date": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")},
     }
     validate_chapter_manifest(manifest)

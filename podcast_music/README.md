@@ -23,19 +23,16 @@ to close the theory audio. Its duration is included in the final block's timing.
 ## Quiz audio
 
 Scripts may continue after `[FINAL]` with `[PREGUNTAS]`, numbered
-`[PREGUNTA_N]`, `[OPCION_CORRECTA_N]`, `[RESPUESTA_N]`, and the shared
-`[INCORRECTO]`, `[CORRECTO]`, `[ESPERA_1]`, `[ESPERA_2]`, `[FIN_PREGUNTAS]`
-blocks. Question numbers are positive integers and are not limited to two
+`[PREGUNTA_N]`, `[OPCION_CORRECTA_N]`, `[RESPUESTA_N]`, optional
+`[CONTINUAR]`, and `[FIN_PREGUNTAS]` blocks. Question numbers are positive integers and are not limited to two
 questions. Each quiz tag must be unique within a chapter and contain text.
-`[OPCION_CORRECTA_N]` contains the answer letter, which is also synthesized.
+`[OPCION_CORRECTA_N]` contains the answer letter, which is never synthesized.
 
 Directory generation keeps `publish/{podcast}/{idioma}/ch{NN}/v{N}/ch{NN}.mp3`
-for theory only, from `[NOMBRE_PODCAST]` through `[FINAL]` and the closing jingle.
-Each quiz block is exported next to it in `quiz/`, using the lowercase tag as
-the filename, for example `quiz/pregunta_1.mp3`, `quiz/opcion_correcta_1.mp3`,
-and `quiz/fin_capitulo.mp3`. These files contain only normalized speech:
-no background music, jingles, or crossfades. The chapter JSON lists their tags
-and R2 keys under `quiz`; theory block timings exclude quiz audio.
+for the entire chapter: theory, closing jingle, and quiz speech. Quiz speech has
+no background music or jingles. The chapter JSON lists quiz tags and answer
+metadata under `quiz`, without separate audio keys. Each question entry has
+`start_sec` and `end_sec` measured in the chapter audio.
 
 Questions must include the spoken alternatives, each with a unique single-letter
 label: `A.`, `A)`, `(A)` or `A:` followed by whitespace and the alternative text.
@@ -43,18 +40,16 @@ Labels may be inline or on separate lines. The manifest's `option_letters` lists
 those actual labels in source order; it never assumes four alternatives.
 `OPCION_CORRECTA_N` must contain exactly one of those letters (case-insensitive);
 it becomes uppercase `correct_option` in the manifest. Each question must have
-its matching correct-option and explanation blocks. When a quiz is present,
-all five shared segments and `FIN_PREGUNTAS` are required (the shared segments are
-`PREGUNTAS`, `INCORRECTO`, `CORRECTO`, `ESPERA_1`, `ESPERA_2`).
+its matching correct-option and explanation blocks, in that order. A quiz must
+begin with `PREGUNTAS` and end with `FIN_PREGUNTAS`.
 
-The correct-option MP3 is still generated for compatibility, but is not part of
-the app's playback sequence. Write explanations that identify and explain the
-correct answer without assuming success or failure. Feedback and waiting phrases
-must work with any question. The generator does not rewrite these texts, implement
-answer handling, or insert response-waiting silences.
+Exactly five seconds of silence are inserted between the end of each question
+and its explanation. The question's `end_sec` marks the end of the question
+audio, before the silence. Write explanations that identify and explain the
+correct answer without assuming success or failure.
 
-In text-input mode the theory output remains a WAV, with quiz MP3s under the
-job's `quiz/` directory. Generated MP3 paths are shown in the UI in both modes.
+In text-input mode the entire chapter is returned as one WAV for preview and
+one MP3.
 
 ## Chapter manifests (schema version 1)
 
@@ -62,7 +57,7 @@ In Gradio, select **Version de publicacion** (a positive integer, default `1`)
 and **Silencio entre bloques (segundos)** (finite, nonnegative, default `0`).
 All chapter MP3s and `ch{NN}.json` go under
 `publish/{podcast}/{language}/ch{NN}/v{N}/`. Only directory mode publishes a
-chapter manifest; text mode retains its existing WAV/quiz workflow.
+chapter manifest; text mode returns a WAV preview and one MP3.
 
 Publication requires a local, nonempty reference audio file. Upload/select one
 in Gradio if missing. The same persisted reference is passed to synthesis and its
@@ -100,7 +95,7 @@ requested bitrate or rounded WAV timings. SHA-256 covers the final MP3 bytes.
 MP3 frame padding can extend the reported duration beyond the final mixed block.
 Validation requires finite times, `0 <= start_sec < end_sec <= duration_sec`,
 consecutive chronological orders and no overlapping blocks; gaps are valid.
-The updated mixer is identified by `podcast_mix_version: 5`.
+The updated mixer is identified by `podcast_mix_version: 6`.
 
 ### Hashes and immutable versions
 
@@ -125,8 +120,7 @@ the required music assets. It is not a claim that stochastic synthesis with
 seed `0` is deterministic; only the final MP3 SHA-256 identifies its bytes.
 
 An existing version is reused only when this complete request hash matches,
-the manifest validates, the final MP3's measured metadata/hash matches, and all
-expected quiz MP3s exist. A changed configuration, corrupt MP3, missing quiz file
+the manifest validates and the final MP3's measured metadata/hash matches. A changed configuration, corrupt MP3
 or unverifiable manifest is an explicit error: choose a new version. Published
 versions are never silently repaired or overwritten.
 
@@ -141,9 +135,10 @@ Older unversioned outputs are left untouched.
 ### Upload chapter audio to Cloudflare R2
 
 After generation, run [podcast_r2.py](../podcast_r2.py) from the repository root.
-It uploads **only** `audio.r2_key` and every `quiz[].r2_key`, including
-`OPCION_CORRECTA_N`. An empty or absent `quiz` is supported. It never uploads the
-JSON manifest, WAVs, sources, or unreferenced MP3s. Keys and versions are used
+For new manifests it uploads **only** `audio.r2_key`. Legacy manifests with
+`quiz[].r2_key` still upload those referenced separate quiz files. An empty or
+absent `quiz` is supported. It never uploads the JSON manifest, WAVs, sources,
+or unreferenced MP3s. Keys and versions are used
 exactly as written, without adding the bucket name or any prefix.
 
 Install the declared upload dependencies in your existing environment:
@@ -187,7 +182,7 @@ python podcast_r2.py "publish\clode-en-route\fr\ch02\v1\ch02.json" "publish\clod
 ```
 
 The local layout is the generator's publication directory: the main `chNN.mp3`
-is next to `chNN.json`; quiz MP3s are in its `quiz` subdirectory. The directory
+is next to `chNN.json`. For legacy manifests, quiz MP3s are in a `quiz` subdirectory. The directory
 can be relocated as a unit: an R2 key is **not** interpreted as a local path.
 All references, safe paths, compatible duplicate keys, file existence and the
 main audio's full SHA-256 are checked before any upload for that manifest.

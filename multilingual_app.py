@@ -73,7 +73,7 @@ PODCAST_BLOCK_PATTERN = re.compile(
     r"ESPERA_[12]|CONTINUAR|FIN_PREGUNTAS)\]",
     flags=re.IGNORECASE,
 )
-PODCAST_MIX_VERSION = 5
+PODCAST_MIX_VERSION = 6
 FINAL_JINGLE_FILENAME = "jingle2.wav"
 # {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo-en-slug}.txt
 SCRIPT_NAME_PATTERN = re.compile(
@@ -408,7 +408,7 @@ def podcast_block_filename(block: dict[str, str | int], index: int) -> str:
 def split_podcast_blocks(
     blocks: list[dict[str, str | int]],
 ) -> tuple[list[dict[str, str | int]], list[dict[str, str | int]]]:
-    """Keep the quiz out of the theory mix and reject ambiguous quiz filenames."""
+    """Separate theory and quiz, rejecting ambiguous quiz tags."""
     theory = []
     quiz = []
     quiz_tags = set()
@@ -574,7 +574,17 @@ def mix_podcast_blocks(
     jingle_overlap_samples = int(sample_rate * 2.0)
     gap_samples = round(validate_gap(gap_sec) * sample_rate)
     for index, next_audio in enumerate(block_audio[1:]):
-        if gap_samples:
+        previous_tag = str(blocks[index]["tag"])
+        next_tag = str(blocks[index + 1]["tag"])
+        if previous_tag == "FINAL":
+            closing_jingle = as_stereo(load_audio(PODCAST_MUSIC_DIR / FINAL_JINGLE_FILENAME, sample_rate))
+            mixed_parts.append(closing_jingle)
+            cursor += closing_jingle.shape[-1]
+            block_ranges[-1] = (block_ranges[-1][0], cursor)
+        if previous_tag.startswith("PREGUNTA_") and next_tag == previous_tag.replace("PREGUNTA_", "RESPUESTA_"):
+            mixed_parts.append(torch.zeros(2, 5 * sample_rate))
+            cursor += 5 * sample_rate
+        elif gap_samples and previous_tag in PODCAST_BLOCK_TAGS and next_tag in PODCAST_BLOCK_TAGS:
             mixed_parts.append(torch.zeros(2, gap_samples))
             cursor += gap_samples
         transition_filename = podcast_transition_filename(blocks[index], blocks[index + 1])
@@ -675,17 +685,6 @@ def convert_wav_to_mp3(wav_path: Path, mp3_path: Path, bitrate_kbps: int = MP3_B
     temporary_mp3_path = mp3_path.with_suffix(".tmp.mp3")
     temporary_mp3_path.write_bytes(mp3_data)
     temporary_mp3_path.replace(mp3_path)
-
-
-def export_quiz_audio(manifest: dict, output_dir: Path) -> list[dict[str, str]]:
-    outputs = []
-    for block in manifest.get("quiz_outputs", []):
-        quiz_dir = output_dir / "quiz"
-        quiz_dir.mkdir(parents=True, exist_ok=True)
-        mp3_path = quiz_dir / f"{block['tag'].lower()}.mp3"
-        convert_wav_to_mp3(Path(block["path"]), mp3_path)
-        outputs.append({"tag": block["tag"], "path": str(mp3_path.resolve())})
-    return outputs
 
 
 def list_script_files(scripts_dir: str | None) -> list[Path]:
@@ -851,7 +850,11 @@ def synthesize_script(
     empty_blocks = [str(block["tag"]) for block in podcast_blocks if not block["text"]]
     if empty_blocks:
         raise gr.Error(f"Podcast blocks without text: {', '.join(empty_blocks)}")
-    generation_blocks = podcast_blocks or [{
+    try:
+        quiz_metadata(quiz_blocks)
+    except ValueError as error:
+        raise gr.Error(str(error)) from error
+    generation_blocks = [block for block in podcast_blocks if not str(block["tag"]).startswith("OPCION_CORRECTA_")] or [{
         "tag": "TEXT",
         "occurrence": 1,
         "text": text_input,
@@ -927,8 +930,7 @@ def synthesize_script(
         combined_path.is_file()
         and (not podcast_blocks or "segments_sec" in previous_manifest)
         and previous_manifest.get("voice_target_dbfs") == VOICE_TARGET_DBFS
-        and len(previous_manifest.get("quiz_outputs", [])) == len(quiz_blocks)
-        and all(Path(output["path"]).is_file() for output in previous_manifest.get("quiz_outputs", []))
+        and (not quiz_blocks or "quiz_segments_sec" in previous_manifest)
     ):
         progress(1, desc=f"{progress_prefix}Recovered completed audio")
         print(f"Recovered completed job {job_id}: {combined_path}")
@@ -1015,18 +1017,18 @@ def synthesize_script(
             concatenate_audio_files(block_chunk_paths, block_path, current_model.sr)
             block_paths.append(block_path)
         block_ranges = mix_podcast_blocks(
-            theory_blocks, block_paths[:len(theory_blocks)], combined_path, current_model.sr,
+            generation_blocks, block_paths, combined_path, current_model.sr,
             gap_sec=gap_sec,
         )
         manifest["segments_sec"] = [
             [start / current_model.sr, end / current_model.sr]
-            for start, end in block_ranges
+            for start, end in block_ranges[:len(theory_blocks)]
         ]
         manifest["block_outputs"] = [str(path.resolve()) for path in block_paths]
-        manifest["quiz_outputs"] = [
-            {"tag": str(block["tag"]), "path": str(path.resolve())}
-            for block, path in zip(quiz_blocks, block_paths[len(theory_blocks):])
-        ]
+        manifest["quiz_segments_sec"] = {
+            str(block["tag"]): [start / current_model.sr, end / current_model.sr]
+            for block, (start, end) in zip(generation_blocks[len(theory_blocks):], block_ranges[len(theory_blocks):])
+        }
     else:
         concatenate_audio_files(chunk_paths, combined_path, current_model.sr)
     manifest["voice_target_dbfs"] = VOICE_TARGET_DBFS
@@ -1080,7 +1082,7 @@ def generate_tts_audio(
     With text, a combined WAV is produced. With a scripts directory, the block scripts
     {podcast}__{idioma}__c{NN}-b{NN}__{titulo}.txt of each chapter are joined in block order and
     synthesized in their own language into publish/{podcast}/{idioma}/ch{NN}/v{N}/ch{NN}.mp3 plus a
-    ch{NN}.json with block timings and voice-only quiz/*.mp3; the used scripts are then
+    ch{NN}.json with block and question timings; the used scripts are then
     moved to processed/{podcast}/{idioma}/ch{NN}/v{N}/.
     Intermediate WAV files are deleted once the MP3 is written. Interrupted jobs keep their parts.
 
@@ -1099,7 +1101,7 @@ def generate_tts_audio(
         gap_sec_input (float): Additional silence between theory blocks, excluding variable jingles.
 
     Returns:
-        tuple: Path to the combined WAV (text mode) and newline-separated generated MP3 paths (directory mode).
+        tuple: Path to the combined WAV (text mode) and newline-separated generated MP3 paths.
     """
     try:
         version = positive_version(version_input)
@@ -1117,11 +1119,11 @@ def generate_tts_audio(
     )
     if text_input and text_input.strip():
         combined_path = synthesize_script(text_input, *generation_args, progress=progress, gap_sec=gap_sec)
-        manifest = load_json(combined_path.parent / "manifest.json")
-        if manifest is None:
-            raise gr.Error(f"No se puede leer el manifiesto de audio: {combined_path.parent}")
-        quiz_outputs = export_quiz_audio(manifest, combined_path.parent)
-        return str(combined_path), "\n".join(output["path"] for output in quiz_outputs)
+        if parse_podcast_blocks(text_input):
+            mp3_path = combined_path.with_suffix(".mp3")
+            convert_wav_to_mp3(combined_path, mp3_path)
+            return str(combined_path), str(mp3_path.resolve())
+        return str(combined_path), ""
 
     script_files = list_script_files(scripts_dir)
     if not script_files:
@@ -1233,7 +1235,6 @@ def generate_tts_audio(
         except ValueError as error:
             raise gr.Error(f"{chapter_name}: {error}") from error
         generation_config["request_hash"] = fingerprint
-        quiz_paths = [output_dir / "quiz" / f"{str(block['tag']).lower()}.mp3" for block in quiz_blocks]
         if output_dir.exists():
             published = load_json(json_path)
             try:
@@ -1245,7 +1246,6 @@ def generate_tts_audio(
                 if (
                     not mp3_path.is_file()
                     or mp3_metadata(mp3_path) != {key: published["audio"][key] for key in ("duration_sec", "bitrate_kbps", "sha256")}
-                    or not all(path.is_file() for path in quiz_paths)
                 ):
                     raise ValueError("La version existente esta incompleta o el MP3 ha cambiado.")
             except ValueError as error:
@@ -1253,7 +1253,7 @@ def generate_tts_audio(
             print(f"Reusing verified publication {chapter_name}/v{version}")
             for script_path in script_paths:
                 move_to_processed(script_path, processed_dir)
-            mp3_paths.extend(str(path.resolve()) for path in [mp3_path, *quiz_paths])
+            mp3_paths.append(str(mp3_path.resolve()))
             continue
 
         print(f"Processing chapter {chapter_name}: {', '.join(path.name for path in script_paths)}")
@@ -1271,6 +1271,12 @@ def generate_tts_audio(
         if manifest is None:
             raise gr.Error(f"No se puede leer el manifiesto de audio: {combined_path.parent}")
         segments = manifest["segments_sec"]
+        quiz_segments = manifest.get("quiz_segments_sec", {})
+        for entry in quiz_entries:
+            if str(entry["tag"]).startswith("PREGUNTA_"):
+                if entry["tag"] not in quiz_segments:
+                    raise gr.Error(f"{chapter_name}: faltan los tiempos de {entry['tag']}.")
+                entry["start_sec"], entry["end_sec"] = quiz_segments[entry["tag"]]
 
         blocks_metadata = []
         intro_open = False
@@ -1305,12 +1311,6 @@ def generate_tts_audio(
         try:
             staged_mp3 = staging_dir / mp3_path.name
             convert_wav_to_mp3(combined_path, staged_mp3)
-            quiz_outputs = export_quiz_audio(manifest, staging_dir)
-            if (
-                {output["tag"] for output in quiz_outputs} != {entry["tag"] for entry in quiz_entries}
-                or not all(Path(output["path"]).is_file() for output in quiz_outputs)
-            ):
-                raise gr.Error(f"{chapter_name}: faltan segmentos de audio del quiz.")
             try:
                 published = build_chapter_manifest(
                     podcast=podcast, language=chapter_language, chapter=chapter,
@@ -1330,7 +1330,6 @@ def generate_tts_audio(
             move_to_processed(script_path, processed_dir)
         print(f"Saved {mp3_path} and {json_path.name}; moved scripts to {processed_dir}")
         mp3_paths.append(str(mp3_path.resolve()))
-        mp3_paths.extend(str(path.resolve()) for path in quiz_paths)
 
     progress(1, desc="All scripts complete")
     return gr.update(), "\n".join(mp3_paths)
@@ -1355,7 +1354,7 @@ with gr.Blocks() as demo:
             with gr.Row():
                 scripts_dir = gr.Textbox(
                     label="Directorio de guiones (.txt)",
-                    info="Se usa solo si el cuadro de texto está vacío. Formato: {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo}.txt. Salida: publish/{podcast}/{idioma}/ch{NN}/v{N}/ con MP3, manifest y quiz/. Las versiones publicadas no se sobrescriben.",
+                    info="Se usa solo si el cuadro de texto está vacío. Formato: {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo}.txt. Salida: publish/{podcast}/{idioma}/ch{NN}/v{N}/ con un MP3 y su manifest. Las versiones publicadas no se sobrescriben.",
                     placeholder="C:\\ruta\\a\\guiones",
                     scale=4,
                 )
@@ -1383,7 +1382,7 @@ with gr.Blocks() as demo:
                 block_gap = gr.Number(
                     label="Silencio entre bloques (segundos)", value=0, minimum=0,
                 )
-            gr.Markdown("El silencio se añade solo entre bloques de teoría; los jingles tienen duración variable.")
+            gr.Markdown("El silencio configurado se añade solo entre bloques de teoría; tras cada pregunta se añaden 5 segundos.")
             
             language_id = gr.Dropdown(
                 choices=[(name, code) for code, name in UI_LANGUAGES.items()],
@@ -1436,14 +1435,14 @@ with gr.Blocks() as demo:
                 format="wav",
             )
             mp3_output = gr.Textbox(
-                label="MP3 generados (capítulos y quiz)",
+                label="MP3 generados (capítulos)",
                 lines=4,
                 interactive=False,
             )
             gr.Markdown(f"Fragmentos temporales en `{CACHE_DIR}`; capítulos listos para publicar en `{PUBLISH_DIR}`")
             with gr.Accordion("Subir a Cloudflare R2", open=False):
                 gr.Markdown(
-                    "Sube el MP3 y los segmentos de quiz de los capítulos marcados "
+                    "Sube el MP3 de los capítulos marcados "
                     "(nunca el manifest). Requiere el `.env` con las variables R2."
                 )
                 r2_chapters = gr.CheckboxGroup(
