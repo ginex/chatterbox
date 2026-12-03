@@ -69,6 +69,53 @@ def chapter_prefix(podcast: str, language: str, chapter: int, version: int) -> s
     return f"{podcast}/{language}/ch{chapter:02d}/v{version}"
 
 
+def render_script_text(text: str, *, phonetic: bool = False) -> str:
+    pattern = r"\[\[([^\[\]|\r\n]+)\|([^\[\]|\r\n]+)\]\]"
+
+    def replace(match: re.Match[str]) -> str:
+        original, pronunciation = (part.strip() for part in match.groups())
+        if not original or not pronunciation:
+            raise ValueError("Cada [[original|fonetica]] debe contener ambos textos.")
+        return pronunciation if phonetic else original
+
+    rendered = re.sub(pattern, replace, text)
+    if "[[" in rendered or "]]" in rendered:
+        raise ValueError("Formato de pronunciacion no valido; usa [[original|fonetica]].")
+    return rendered
+
+
+def parse_question_options(text: str) -> tuple[str, list[dict[str, str]], str] | None:
+    pattern = re.compile(r"\[(OPCION\b[^\]\r\n]*|FIN_OPCIONES\b[^\]\r\n]*)\]", re.IGNORECASE)
+    matches = list(pattern.finditer(text))
+    speech = pattern.sub("", text).strip()
+    if re.search(r"\[(?:OPCION\b|FIN_OPCIONES\b)", speech, re.IGNORECASE):
+        raise ValueError("Etiqueta de opcion sin cerrar; usa [OPCION: A] y [FIN_OPCIONES].")
+    if not matches:
+        return None
+
+    question = text[:matches[0].start()].strip()
+    options = []
+    for index, match in enumerate(matches):
+        marker = match[1].strip().upper()
+        if marker == "FIN_OPCIONES":
+            if not options or index != len(matches) - 1:
+                raise ValueError("[FIN_OPCIONES] debe aparecer una sola vez, despues de la ultima opcion.")
+            continue
+        option = re.fullmatch(r"OPCION\s*:\s*([A-Z])\s*", marker)
+        if option is None:
+            raise ValueError("Etiqueta de opcion no valida; usa [OPCION: A].")
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        option_text = text[match.end():end].strip()
+        if not option_text:
+            raise ValueError(f"[OPCION: {option[1]}] debe contener texto.")
+        options.append({"letter": option[1], "text": option_text})
+
+    letters = [option["letter"] for option in options]
+    if not question or len(letters) < 2 or len(set(letters)) != len(letters):
+        raise ValueError("Cada pregunta requiere texto y al menos dos opciones con letras distintas.")
+    return question, options, speech
+
+
 def quiz_question_numbers(tags: set[str]) -> set[str]:
     shared = {"PREGUNTAS", "FIN_PREGUNTAS"}
     tags = tags - {"CONTINUAR"}  # opcional
@@ -80,9 +127,10 @@ def quiz_question_numbers(tags: set[str]) -> set[str]:
         raise ValueError("El quiz debe contener al menos una PREGUNTA_N.")
     expected = shared | {
         f"{prefix}_{number}"
-        for number in questions for prefix in ("PREGUNTA", "OPCION_CORRECTA", "RESPUESTA")
+        for number in questions for prefix in ("PREGUNTA", "RESPUESTA")
     }
-    if tags != expected:
+    optional = {f"OPCION_CORRECTA_{number}" for number in questions}
+    if not expected <= tags or tags - expected - optional:
         raise ValueError(
             f"Quiz incompleto o etiquetas sin pregunta: {', '.join(sorted(tags ^ expected))}"
         )
@@ -92,7 +140,8 @@ def quiz_question_numbers(tags: set[str]) -> set[str]:
 def quiz_metadata(blocks: list[dict]) -> list[dict]:
     if not blocks:
         return []
-    by_tag = {str(block["tag"]): str(block["text"]).strip() for block in blocks}
+    by_tag = {str(block["tag"]): render_script_text(str(block["text"])).strip() for block in blocks}
+    source_blocks = {str(block["tag"]): block for block in blocks}
     if len(by_tag) != len(blocks) or any(not text for text in by_tag.values()):
         raise ValueError("Las etiquetas de quiz deben ser unicas y tener texto.")
     questions = quiz_question_numbers(set(by_tag))
@@ -101,26 +150,52 @@ def quiz_metadata(blocks: list[dict]) -> list[dict]:
         raise ValueError("El quiz debe empezar con PREGUNTAS y terminar con FIN_PREGUNTAS.")
     for number in questions:
         index = tags.index(f"PREGUNTA_{number}")
-        if tags[index + 1:index + 3] != [f"OPCION_CORRECTA_{number}", f"RESPUESTA_{number}"]:
+        following = (
+            [f"RESPUESTA_{number}"] if "correct_option" in source_blocks[f"PREGUNTA_{number}"]
+            else [f"OPCION_CORRECTA_{number}", f"RESPUESTA_{number}"]
+        )
+        if tags[index + 1:index + 1 + len(following)] != following:
             raise ValueError(f"PREGUNTA_{number} debe ir seguida de su opcion correcta y respuesta.")
     metadata = {tag: {"tag": tag} for tag in by_tag}
     option_pattern = re.compile(r"(?<!\w)(?:\(([A-Za-z])\)|([A-Za-z])[.):])\s+")
     for number in questions:
         tag = f"PREGUNTA_{number}"
-        matches = list(option_pattern.finditer(by_tag[tag]))
-        letters = [(match.group(1) or match.group(2)).upper() for match in matches]
-        if len(letters) < 2 or len(set(letters)) != len(letters):
-            raise ValueError(f"[{tag}]: identifica al menos dos alternativas distintas con A., B., A) o (A).")
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(by_tag[tag])
-            if not by_tag[tag][match.end():end].strip():
-                raise ValueError(f"[{tag}]: hay una alternativa sin texto.")
+        tagged_options = parse_question_options(by_tag[tag])
+        if tagged_options is not None:
+            question, options, _ = tagged_options
+            letters = [option["letter"] for option in options]
+        else:
+            matches = list(option_pattern.finditer(by_tag[tag]))
+            letters = [(match.group(1) or match.group(2)).upper() for match in matches]
+            if len(letters) < 2 or len(set(letters)) != len(letters):
+                raise ValueError(f"[{tag}]: identifica al menos dos alternativas distintas con A., B., A) o (A).")
+            question = by_tag[tag][:matches[0].start()].strip()
+            options = []
+            for index, match in enumerate(matches):
+                end = matches[index + 1].start() if index + 1 < len(matches) else len(by_tag[tag])
+                option_text = by_tag[tag][match.end():end].strip()
+                if not option_text:
+                    raise ValueError(f"[{tag}]: hay una alternativa sin texto.")
+                options.append({"letter": letters[index], "text": option_text})
         correct_tag = f"OPCION_CORRECTA_{number}"
-        correct = by_tag[correct_tag].upper()
+        source = source_blocks[tag]
+        correct = str(source.get("correct_option", by_tag.get(correct_tag, ""))).strip().upper()
         if not re.fullmatch(r"[A-Z]", correct) or correct not in letters:
             raise ValueError(f"[{correct_tag}] debe contener solo una letra incluida en [{tag}].")
-        metadata[tag]["option_letters"] = letters
-        metadata[correct_tag]["correct_option"] = correct
+        if "correct_option" in source:
+            if correct_tag in by_tag:
+                raise ValueError(f"[{tag}]: la opcion correcta no debe repetirse en otra etiqueta.")
+            block_number = source.get("block_number")
+            if not question or type(block_number) is not int or block_number < 1:
+                raise ValueError(f"[{tag}]: faltan el texto de pregunta o un BLOQUE positivo.")
+            metadata[tag].update(
+                question_number=int(number), block_order=block_number,
+                question=question, explanation=by_tag[f"RESPUESTA_{number}"],
+                option_letters=options, correct_option=correct,
+            )
+        else:
+            metadata[tag]["option_letters"] = letters
+            metadata[correct_tag]["correct_option"] = correct
     return list(metadata.values())
 
 
@@ -231,10 +306,33 @@ def validate_chapter_manifest(manifest: dict) -> None:
             if not previous_end <= start < end <= audio["duration_sec"]:
                 raise ValueError(f"Tiempos invalidos o desordenados en {tag}.")
             previous_end = end
-            letters = entry.get("option_letters", [])
-            if len(letters) < 2 or len(set(letters)) != len(letters) or any(not re.fullmatch("[A-Z]", letter) for letter in letters):
+            options = entry.get("option_letters", [])
+            if any(field in entry for field in ("question_number", "question", "explanation", "block_order", "correct_option")):
+                require_fields(entry, ("question_number", "question", "explanation", "block_order", "correct_option"), tag)
+                if type(entry["question_number"]) is not int or entry["question_number"] != int(tag.removeprefix("PREGUNTA_")):
+                    raise ValueError(f"question_number no valido: {tag}.")
+                if type(entry["block_order"]) is not int or entry["block_order"] not in {block["order"] for block in blocks}:
+                    raise ValueError(f"block_order no valido: {tag}.")
+                for field in ("question", "explanation"):
+                    if not isinstance(entry[field], str) or not entry[field].strip():
+                        raise ValueError(f"{field} no valido: {tag}.")
+                if not isinstance(options, list) or any(
+                    not isinstance(option, dict) or not isinstance(option.get("letter"), str)
+                    or not isinstance(option.get("text"), str) or not option["text"].strip()
+                    for option in options
+                ):
+                    raise ValueError(f"option_letters no valido: {tag}.")
+                letters = [option["letter"] for option in options]
+                correct = entry["correct_option"]
+            else:
+                letters = options
+                correct = by_tag.get(tag.replace("PREGUNTA_", "OPCION_CORRECTA_"), {}).get("correct_option")
+            if (
+                not isinstance(letters, list) or len(letters) < 2
+                or any(not isinstance(letter, str) or not re.fullmatch("[A-Z]", letter) for letter in letters)
+                or len(set(letters)) != len(letters)
+            ):
                 raise ValueError(f"option_letters no valido: {tag}.")
-            correct = by_tag.get(tag.replace("PREGUNTA_", "OPCION_CORRECTA_"), {}).get("correct_option")
             if correct not in letters:
                 raise ValueError(f"correct_option no coincide con option_letters: {tag}.")
 

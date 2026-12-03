@@ -22,11 +22,11 @@ to close the theory audio. Its duration is included in the final block's timing.
 
 ## Quiz audio
 
-Scripts may continue after `[FINAL]` with `[PREGUNTAS]`, numbered
-`[PREGUNTA_N]`, `[OPCION_CORRECTA_N]`, `[RESPUESTA_N]`, optional
-`[CONTINUAR]`, and `[FIN_PREGUNTAS]` blocks. Question numbers are positive integers and are not limited to two
-questions. Each quiz tag must be unique within a chapter and contain text.
-`[OPCION_CORRECTA_N]` contains the answer letter, which is never synthesized.
+Scripts may continue after `[FINAL]` with `[PREGUNTAS]`, question headers
+such as `[PREGUNTA: 1 BLOQUE: 2 OPCION_CORRECTA: A]`, matching `[RESPUESTA_1]`
+explanations, optional `[CONTINUAR]`, and `[FIN_PREGUNTAS]`. Question numbers
+are positive integers and need not be consecutive. Each tag must be unique
+within a chapter and contain text. Header metadata is never synthesized.
 
 Directory generation keeps `publish/{podcast}/{idioma}/ch{NN}/v{N}/ch{NN}.mp3`
 for the entire chapter: theory, closing jingle, and quiz speech. Quiz speech has
@@ -34,17 +34,62 @@ no background music or jingles. The chapter JSON lists quiz tags and answer
 metadata under `quiz`, without separate audio keys. Each question entry has
 `start_sec` and `end_sec` measured in the chapter audio.
 
-Questions must include the spoken alternatives, each with a unique single-letter
-label: `A.`, `A)`, `(A)` or `A:` followed by whitespace and the alternative text.
-Labels may be inline or on separate lines. The manifest's `option_letters` lists
-those actual labels in source order; it never assumes four alternatives.
-`OPCION_CORRECTA_N` must contain exactly one of those letters (case-insensitive);
-it becomes uppercase `correct_option` in the manifest. Each question must have
-its matching correct-option and explanation blocks, in that order. A quiz must
-begin with `PREGUNTAS` and end with `FIN_PREGUNTAS`.
+Questions should delimit alternatives with unique single-letter `[OPCION: X]`
+markers. Each marker closes the preceding alternative; a single `[FIN_OPCIONES]`
+closes the last one. Text after it, such as "Reponds maintenant", is spoken but
+excluded from the question and all alternatives in the manifest. The end marker
+can be omitted when `[RESPUESTA_N]` immediately follows the last alternative.
+The markers themselves are never spoken.
+
+```text
+[PREGUNTA: 1 BLOQUE: 2 OPCION_CORRECTA: A]
+Which service?
+[OPCION: A]
+Option A. [[GitHub|guitjab]] Actions.
+[OPCION: B]
+Option B. Another service.
+[FIN_OPCIONES]
+Choose now.
+[RESPUESTA_1]
+The answer is A.
+```
+
+Each alternative's text is preserved inside its boundaries, including an
+optional spoken prefix such as "Option A."; no prefix is synthesized from the
+marker. Alternatives can span multiple lines. At least two nonempty alternatives
+with different letters are required. Duplicate, malformed or misplaced markers
+are errors. Legacy untagged `A.`, `A)`, `(A)` and `A:` labels remain supported.
+Each question is immediately followed by its `[RESPUESTA_N]`. A quiz begins
+with `PREGUNTAS` and ends with `FIN_PREGUNTAS`.
+The manifest normalizes question tags to `PREGUNTA_N` and adds:
+
+- `question_number`: the number from the header.
+- `block_order`: the referenced section's actual manifest `order`. `BLOQUE: 2`
+  means the second `[SECCION]`, not order 2; with an Intro block, it is order 3.
+- `correct_option`: the uppercase answer letter from the header, which must
+  match an existing alternative.
+- `question`: the question text before the alternatives.
+- `explanation`: the text of `[RESPUESTA_N]`.
+- `option_letters`: objects in source order, for example
+  `[{"letter": "A", "text": "GitHub"}, {"letter": "B", "text": "Another option"}]`.
+
+All display text uses original spellings, not phonetic transcriptions.
+Legacy `[PREGUNTA_N]` plus `[OPCION_CORRECTA_N]` scripts remain supported
+with their previous manifest format.
+
+### Pronunciation markup
+
+Use `[[original|phonetic]]` anywhere in spoken text, including titles,
+questions, alternatives and explanations. For example, `[[GitHub|guitjab]]`
+sends only `guitjab` to TTS, but writes only `GitHub` in manifest display text.
+Neither view includes the brackets, separator or other variant. Empty or
+malformed annotations are rejected. This also applies to plain text input.
+
+`[TITULO_SECCION]` is no longer needed: section titles come from the first
+spoken line, using original spellings. Legacy title markers remain supported.
 
 Exactly five seconds of silence are inserted between the end of each question
-and its explanation. The question's `end_sec` marks the end of the question
+and its explanation, after any closing spoken prompt. The question's `end_sec` marks the end of the question
 audio, before the silence. Write explanations that identify and explain the
 correct answer without assuming success or failure.
 
@@ -95,7 +140,7 @@ requested bitrate or rounded WAV timings. SHA-256 covers the final MP3 bytes.
 MP3 frame padding can extend the reported duration beyond the final mixed block.
 Validation requires finite times, `0 <= start_sec < end_sec <= duration_sec`,
 consecutive chronological orders and no overlapping blocks; gaps are valid.
-The updated mixer is identified by `podcast_mix_version: 6`.
+The updated generator is identified by `podcast_mix_version: 8`.
 
 ### Hashes and immutable versions
 

@@ -73,6 +73,46 @@ SCRIPT = """[NOMBRE_PODCAST] Podcast
 [FIN_PREGUNTAS] The end
 """
 
+SECTION_TITLE = "Bloque 2. \u00bfPor qu\u00e9 necesitamos esta fluidez?"
+TITLED_SCRIPT = SCRIPT.replace(
+    "[SECCION] Theory",
+    f"[SECCION]\n\n[TITULO_SECCION]\n\n{SECTION_TITLE}\n\nTheory",
+)
+
+PHONETIC_SCRIPT = """[NOMBRE_PODCAST] [[GitHub|guitjab]]
+[NOMBRE_CAPITULO] [[API|ei pi ai]]
+[INTRO_CAPITULO] Introduction
+[SECCION] First section
+[SECCION] Using [[GitHub|guitjab]]
+Theory with [[Skilljar|esquil yar]].
+[FINAL] Goodbye
+[PREGUNTAS] Quiz introduction
+[PREGUNTA: 1 BLOQUE: 2 OPCION_CORRECTA: A]
+Which [[GitHub|guitjab]] service?
+A. [[GitHub|guitjab]] Actions.
+B. [[Skilljar|esquil yar]].
+[RESPUESTA_1] Use [[GitHub|guitjab]] Actions.
+[PREGUNTA: 12 BLOQUE: 1 OPCION_CORRECTA: C]
+Another [[API|ei pi ai]]?
+A) First.
+C) [[GitHub|guitjab]].
+[RESPUESTA_12] Choose [[GitHub|guitjab]].
+[CONTINUAR] Let us continue
+[FIN_PREGUNTAS] The end
+"""
+
+TAGGED_OPTIONS_SCRIPT = PHONETIC_SCRIPT.replace(
+    "A. [[GitHub|guitjab]] Actions.\nB. [[Skilljar|esquil yar]].",
+    "[OPCION: A]\nOption A. [[GitHub|guitjab]] Actions.\n\n"
+    "[OPCION: B]\nOption B. [[Skilljar|esquil yar]].\n\n"
+    "[FIN_OPCIONES]\nR\u00e9ponds maintenant.",
+).replace(
+    "A) First.\nC) [[GitHub|guitjab]].",
+    "[OPCION: A]\nOption A. First.\n\n"
+    "[OPCION: C]\nOption C. [[GitHub|guitjab]].\n\n"
+    "[FIN_OPCIONES]\nTu peux r\u00e9pondre.",
+)
+
 
 class PodcastQuizTests(unittest.TestCase):
     def setUp(self):
@@ -103,6 +143,33 @@ class PodcastQuizTests(unittest.TestCase):
             with self.subTest(script=script), self.assertRaises(ValueError):
                 self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](script))
 
+    def test_section_title_is_metadata_not_speech_or_a_separate_block(self):
+        blocks = self.app["parse_podcast_blocks"](TITLED_SCRIPT)
+        self.assertEqual(len(blocks), len(self.app["parse_podcast_blocks"](SCRIPT)))
+        self.assertEqual(blocks[3], {
+            "tag": "SECCION", "occurrence": 1, "title": SECTION_TITLE, "text": "Theory",
+        })
+        blocks = self.app["parse_podcast_blocks"](
+            "[seccion]\r\n[titulo_seccion]\r\n\r\nFirst title.\r\n\r\n"
+            "FIRST SPOKEN LINE.\r\nMore speech.\r\n"
+            "[SECCION] [TITULO_SECCION] Second title\nSecond speech",
+        )
+        self.assertEqual(blocks[0]["title"], "First title.")
+        self.assertEqual(blocks[0]["text"], "FIRST SPOKEN LINE.\nMore speech.")
+        self.assertEqual(blocks[1]["title"], "Second title")
+        self.assertEqual(blocks[1]["occurrence"], 2)
+
+    def test_invalid_section_title_metadata_raises_explicit_error(self):
+        for script in (
+            "[SECCION] [TITULO_SECCION]",
+            "[SECCION] [TITULO_SECCION] Title only\n\n[FINAL] Bye",
+            "[SECCION] Speech [TITULO_SECCION] Title\nMore speech",
+            "[SECCION] [TITULO_SECCION] Title\n[TITULO_SECCION] Other\nSpeech",
+            "[FINAL] [TITULO_SECCION] Title\nSpeech",
+        ):
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, "TITULO_SECCION"):
+                self.app["parse_podcast_blocks"](script)
+
     def test_removed_quiz_tags_are_rejected_not_spoken(self):
         blocks = self.app["parse_podcast_blocks"](SCRIPT.replace(
             "[FIN_PREGUNTAS]", "[INCORRECTO] Obsolete [FIN_PREGUNTAS]",
@@ -110,6 +177,84 @@ class PodcastQuizTests(unittest.TestCase):
         _, quiz = self.app["split_podcast_blocks"](blocks)
         with self.assertRaisesRegex(ValueError, "INCORRECTO"):
             podcast_manifest.quiz_metadata(quiz)
+
+    def test_new_question_headers_and_phonetic_text_are_parsed(self):
+        blocks = self.app["parse_podcast_blocks"](PHONETIC_SCRIPT)
+        theory, quiz = self.app["split_podcast_blocks"](blocks)
+        self.assertEqual(len(theory), 6)
+        self.assertEqual(theory[4]["text"], "Using GitHub\nTheory with Skilljar.")
+        self.assertEqual(theory[4]["tts_text"], "Using guitjab\nTheory with esquil yar.")
+        question = podcast_manifest.quiz_metadata(quiz)[1]
+        self.assertEqual(question, {
+            "tag": "PREGUNTA_1", "question_number": 1, "block_order": 2,
+            "correct_option": "A", "question": "Which GitHub service?",
+            "explanation": "Use GitHub Actions.",
+            "option_letters": [
+                {"letter": "A", "text": "GitHub Actions."},
+                {"letter": "B", "text": "Skilljar."},
+            ],
+        })
+
+    def test_invalid_question_headers_raise_explicit_error(self):
+        for header in (
+            "[PREGUNTA: 0 BLOQUE: 1 OPCION_CORRECTA: A]",
+            "[PREGUNTA: 1 BLOQUE: 0 OPCION_CORRECTA: A]",
+            "[PREGUNTA: 1 BLOQUE: 2 OPCION_CORRECTA: AB]",
+            "[PREGUNTA: 1 OPCION_CORRECTA: A]",
+        ):
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, "Cabecera"):
+                self.app["parse_podcast_blocks"]("[FINAL] End " + header + " Question")
+
+    def test_new_questions_require_valid_correct_option_and_matching_explanation(self):
+        for script in (
+            PHONETIC_SCRIPT.replace("OPCION_CORRECTA: A", "OPCION_CORRECTA: Z"),
+            PHONETIC_SCRIPT.replace("[RESPUESTA_1]", "[RESPUESTA_2]"),
+            PHONETIC_SCRIPT.replace("[RESPUESTA_1]", "[OPCION_CORRECTA_1] A [RESPUESTA_1]"),
+            PHONETIC_SCRIPT.replace("Which [[GitHub|guitjab]] service?", ""),
+            PHONETIC_SCRIPT.replace("B. [[Skilljar|esquil yar]].", "B. "),
+        ):
+            _, quiz = self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](script))
+            with self.subTest(script=script), self.assertRaises(ValueError):
+                podcast_manifest.quiz_metadata(quiz)
+
+    def test_explicit_option_tags_keep_prompt_out_of_question_and_options(self):
+        _, quiz = self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](TAGGED_OPTIONS_SCRIPT))
+        question = podcast_manifest.quiz_metadata(quiz)[1]
+        self.assertEqual(question["question"], "Which GitHub service?")
+        self.assertEqual(question["option_letters"], [
+            {"letter": "A", "text": "Option A. GitHub Actions."},
+            {"letter": "B", "text": "Option B. Skilljar."},
+        ])
+        self.assertEqual(question["correct_option"], "A")
+        self.assertEqual(question["explanation"], "Use GitHub Actions.")
+        self.assertTrue(str(quiz[1]["tts_text"]).endswith("R\u00e9ponds maintenant."))
+        self.assertNotIn("OPCION", str(quiz[1]["tts_text"]))
+        self.assertNotIn("guitjab", json.dumps(question))
+
+    def test_option_end_marker_is_optional_without_a_trailing_prompt(self):
+        script = TAGGED_OPTIONS_SCRIPT.replace("[FIN_OPCIONES]\nR\u00e9ponds maintenant.", "")
+        _, quiz = self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](script))
+        question = podcast_manifest.quiz_metadata(quiz)[1]
+        self.assertEqual(question["option_letters"][-1], {"letter": "B", "text": "Option B. Skilljar."})
+        self.assertTrue(str(quiz[1]["tts_text"]).endswith("Option B. esquil yar."))
+
+    def test_invalid_explicit_option_layouts_are_rejected(self):
+        for content in (
+            "Question? [OPCION: A] One. [OPCION: A] Duplicate.",
+            "Question? [OPCION: A] [OPCION: B] Two.",
+            "Question? [OPCION: A] One. [FIN_OPCIONES]",
+            "Question? [FIN_OPCIONES] [OPCION: A] One. [OPCION: B] Two.",
+            "Question? [OPCION: A] One. [OPCION: B] Two. [FIN_OPCIONES] [FIN_OPCIONES]",
+            "Question? [OPCION: A] One. [OPCION: B] Two. [FIN_OPCIONES] [OPCION: C] Three.",
+            "Question? [OPCION: AB] One. [OPCION: B] Two.",
+            "Question? [OPCION A] One. [OPCION: B] Two.",
+            "Question? [OPCION: A] One. [OPCION: B] Two. [FIN_OPCIONES",
+        ):
+            script = f"[FINAL] End [PREGUNTAS] Intro [PREGUNTA: 1 BLOQUE: 1 OPCION_CORRECTA: A] {content}"
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                self.app["parse_podcast_blocks"](script)
+        with self.assertRaisesRegex(ValueError, "solo se permiten"):
+            self.app["parse_podcast_blocks"]("[SECCION] Question? [OPCION: A] One. [OPCION: B] Two.")
 
     def test_mixer_repeats_final_transition_jingle_after_speech(self):
         blocks = self.app["parse_podcast_blocks"]("[SECCION] Theory [FINAL] Goodbye")
@@ -156,8 +301,12 @@ class PodcastQuizTests(unittest.TestCase):
                 self.shape = (2, len(values))
 
         blocks = self.app["parse_podcast_blocks"](
-            "[FINAL] Bye [PREGUNTAS] Intro [PREGUNTA_1] Q1 "
-            "[RESPUESTA_1] A1 [PREGUNTA_2] Q2 [RESPUESTA_2] A2 [FIN_PREGUNTAS] End"
+            "[FINAL] Bye [PREGUNTAS] Intro "
+            "[PREGUNTA: 1 BLOQUE: 1 OPCION_CORRECTA: A] Q1 "
+            "[OPCION: A] One. [OPCION: B] Two. [FIN_OPCIONES] Think now. "
+            "[RESPUESTA_1] A1 "
+            "[PREGUNTA: 2 BLOQUE: 1 OPCION_CORRECTA: B] Q2 "
+            "[OPCION: A] One. [OPCION: B] Two. [RESPUESTA_2] A2 [FIN_PREGUNTAS] End"
         )
         audio_by_name = {
             f"{index}.wav": Audio([index + 1] * 2) for index in range(len(blocks))
@@ -190,7 +339,7 @@ class PodcastQuizTests(unittest.TestCase):
             self.assertEqual(answer_start - end, 20)
             self.assertEqual(samples[end:answer_start], [0] * 20)
 
-    def test_synthesis_mixes_quiz_without_speaking_correct_options(self):
+    def configure_synthesis(self):
         self.app.update({
             "CACHE_DIR": self.root,
             "LANGUAGE_MODELS": {"es": {"key": "es-es"}},
@@ -208,8 +357,11 @@ class PodcastQuizTests(unittest.TestCase):
             return [(index, index + 1) for index in range(len(blocks))]
 
         self.app["mix_podcast_blocks"] = Mock(side_effect=mix)
+
+    def test_synthesis_mixes_quiz_without_speaking_correct_options(self):
+        self.configure_synthesis()
         synthesize = self.app["synthesize_script"]
-        combined = synthesize(SCRIPT, "es", remember_request=False)
+        combined = synthesize(TITLED_SCRIPT, "es", remember_request=False)
         mixed_blocks, mixed_paths, *_ = self.app["mix_podcast_blocks"].call_args.args
         self.assertEqual(len(mixed_paths), 12)
         self.assertEqual([block["tag"] for block in mixed_blocks][-7:], [
@@ -220,9 +372,49 @@ class PodcastQuizTests(unittest.TestCase):
         self.assertEqual(len(manifest["segments_sec"]), 5)
         self.assertEqual(manifest["quiz_segments_sec"]["PREGUNTA_1"], [6 / 24000, 7 / 24000])
         self.assertEqual(self.app["get_or_load_model"].return_value.generate.call_count, 12)
+        self.assertEqual(self.app["get_or_load_model"].return_value.generate.call_args_list[3].args[0], "Theory")
+        self.assertFalse(any(
+            "TITULO_SECCION" in call.args[0] or SECTION_TITLE in call.args[0]
+            for call in self.app["get_or_load_model"].return_value.generate.call_args_list
+        ))
         self.assertFalse(any(call.args[0] in ("A", "C") for call in self.app["get_or_load_model"].return_value.generate.call_args_list))
-        synthesize(SCRIPT, "es", remember_request=False)
+        synthesize(TITLED_SCRIPT, "es", remember_request=False)
         self.assertEqual(self.app["mix_podcast_blocks"].call_count, 1)
+
+    def test_synthesis_sends_only_pronunciations_not_headers_to_tts(self):
+        self.configure_synthesis()
+        self.app["synthesize_script"](PHONETIC_SCRIPT, "es", remember_request=False)
+        calls = self.app["get_or_load_model"].return_value.generate.call_args_list
+        texts = [call.args[0] for call in calls]
+        self.assertEqual(len(texts), 13)
+        self.assertEqual(texts[0], "guitjab")
+        self.assertEqual(texts[1], "ei pi ai")
+        self.assertEqual(texts[4], "Using guitjab\nTheory with esquil yar.")
+        self.assertEqual(texts[7], "Which guitjab service?\nA. guitjab Actions.\nB. esquil yar.")
+        self.assertEqual(texts[8], "Use guitjab Actions.")
+        spoken = "\n".join(texts)
+        for excluded in ("[[", "]]", "|", "GitHub", "Skilljar", "API", "OPCION_CORRECTA", "BLOQUE:"):
+            self.assertNotIn(excluded, spoken)
+        mixed = self.app["mix_podcast_blocks"].call_args.args[0]
+        self.assertEqual([block["tag"] for block in mixed][7:9], ["PREGUNTA_1", "RESPUESTA_1"])
+
+    def test_plain_text_input_uses_phonetic_pronunciation(self):
+        self.configure_synthesis()
+        self.app["synthesize_script"]("Use [[GitHub|guitjab]].", "es", remember_request=False)
+        self.assertEqual(self.app["get_or_load_model"].return_value.generate.call_args.args[0], "Use guitjab.")
+
+    def test_tagged_options_are_spoken_without_tags_and_keep_the_closing_prompt(self):
+        self.configure_synthesis()
+        self.app["synthesize_script"](TAGGED_OPTIONS_SCRIPT, "es", remember_request=False)
+        texts = [call.args[0] for call in self.app["get_or_load_model"].return_value.generate.call_args_list]
+        self.assertEqual(len(texts), 13)
+        self.assertIn("Option A. guitjab Actions.", texts[7])
+        self.assertIn("Option B. esquil yar.", texts[7])
+        self.assertTrue(texts[7].endswith("R\u00e9ponds maintenant."))
+        self.assertTrue(texts[9].endswith("Tu peux r\u00e9pondre."))
+        self.assertEqual(texts[8], "Use guitjab Actions.")
+        for excluded in ("[OPCION", "FIN_OPCIONES", "[[", "GitHub", "Skilljar"):
+            self.assertNotIn(excluded, "\n".join(texts))
 
     def configure_publisher(self):
         scripts_dir = self.root / "scripts"
@@ -254,7 +446,10 @@ class PodcastQuizTests(unittest.TestCase):
             theory, quiz = self.app["split_podcast_blocks"](self.app["parse_podcast_blocks"](text))
             self.app["save_json"](job_dir / "manifest.json", {
                 "segments_sec": [[index * 10, (index + 1) * 10] for index in range(len(theory))],
-                "quiz_segments_sec": {"PREGUNTA_1": [55, 60], "PREGUNTA_12": [70, 75]},
+                "quiz_segments_sec": {
+                    "PREGUNTA_1": [len(theory) * 10 + 5, len(theory) * 10 + 10],
+                    "PREGUNTA_12": [len(theory) * 10 + 20, len(theory) * 10 + 25],
+                },
             })
             return combined
 
@@ -302,6 +497,79 @@ class PodcastQuizTests(unittest.TestCase):
         self.assertEqual(self.app["synthesize_script"].call_count, 2)
         self.assertTrue((chapter_dir.parent / "v2" / "ch01.mp3").is_file())
         self.assertFalse((chapter_dir / "ch01.mp3").exists())
+
+    def test_publisher_uses_exact_section_title_without_changing_timings(self):
+        scripts_dir, script = self.configure_publisher()
+        script.write_text(TITLED_SCRIPT, encoding="utf-8")
+        self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        manifest = self.app["load_json"](
+            self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
+        )
+        self.assertEqual(len(manifest["blocks"]), 3)
+        section = manifest["blocks"][1]
+        self.assertEqual(section["title"], SECTION_TITLE)
+        self.assertEqual((section["start_sec"], section["end_sec"]), (30, 40))
+
+    def test_new_question_manifest_uses_original_text_and_actual_block_orders(self):
+        scripts_dir, script = self.configure_publisher()
+        script.unlink()
+        intro, rest = PHONETIC_SCRIPT.split("[SECCION]", 1)
+        sections, quiz = ("[SECCION]" + rest).split("[PREGUNTAS]", 1)
+        for index, content in enumerate((intro, sections, "[PREGUNTAS]" + quiz), start=1):
+            (scripts_dir / f"demo__es__c01-b{index:02d}__block.txt").write_text(content, encoding="utf-8")
+        self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        manifest = self.app["load_json"](
+            self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
+        )
+        self.assertEqual(manifest["title"], "API")
+        self.assertEqual(manifest["blocks"][2]["title"], "Using GitHub")
+        questions = [entry for entry in manifest["quiz"] if entry["tag"].startswith("PREGUNTA_")]
+        self.assertEqual([question["block_order"] for question in questions], [3, 2])
+        self.assertEqual([question["question_number"] for question in questions], [1, 12])
+        self.assertEqual(questions[0]["question"], "Which GitHub service?")
+        self.assertEqual(questions[0]["explanation"], "Use GitHub Actions.")
+        self.assertEqual(questions[0]["option_letters"][0], {"letter": "A", "text": "GitHub Actions."})
+        self.assertEqual(questions[0]["correct_option"], "A")
+        self.assertEqual((questions[0]["start_sec"], questions[0]["end_sec"]), (65, 70))
+        serialized = json.dumps(manifest)
+        for excluded in ("[[", "]]", "guitjab", "esquil yar", "ei pi ai", "OPCION_CORRECTA_"):
+            self.assertNotIn(excluded, serialized)
+        podcast_manifest.validate_chapter_manifest(manifest)
+        for changes in (
+            {"block_order": 99}, {"question_number": 2}, {"question": ""},
+            {"explanation": ""}, {"correct_option": "Z"},
+            {"option_letters": [{"letter": "A", "text": ""}]},
+        ):
+            previous = questions[0].copy()
+            questions[0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                podcast_manifest.validate_chapter_manifest(manifest)
+            questions[0].clear()
+            questions[0].update(previous)
+
+    def test_question_cannot_reference_nonexistent_section(self):
+        scripts_dir, script = self.configure_publisher()
+        script.write_text(PHONETIC_SCRIPT.replace("BLOQUE: 2", "BLOQUE: 3"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "BLOQUE que no existe"):
+            self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        self.app["synthesize_script"].assert_not_called()
+
+    def test_published_manifest_does_not_include_option_tags_or_closing_prompts(self):
+        scripts_dir, script = self.configure_publisher()
+        script.write_text(TAGGED_OPTIONS_SCRIPT, encoding="utf-8")
+        self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        manifest = self.app["load_json"](
+            self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
+        )
+        question = manifest["quiz"][1]
+        self.assertEqual(question["block_order"], 3)
+        self.assertEqual(question["question"], "Which GitHub service?")
+        self.assertEqual(question["option_letters"][-1], {"letter": "B", "text": "Option B. Skilljar."})
+        self.assertEqual((question["start_sec"], question["end_sec"]), (65, 70))
+        serialized = json.dumps(manifest, ensure_ascii=False)
+        for excluded in ("[OPCION", "FIN_OPCIONES", "R\u00e9ponds maintenant.", "Tu peux r\u00e9pondre.", "guitjab"):
+            self.assertNotIn(excluded, serialized)
+        podcast_manifest.validate_chapter_manifest(manifest)
 
     def test_export_failure_keeps_scripts_and_cached_audio_for_retry(self):
         scripts_dir, script = self.configure_publisher()

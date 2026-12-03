@@ -13,6 +13,7 @@ from podcast_manifest import (
     mp3_metadata,
     positive_version,
     quiz_metadata,
+    render_script_text,
     reference_voice_id,
     request_hash,
     scripts_hash,
@@ -194,6 +195,17 @@ class ChapterManifestTests(unittest.TestCase):
         self.mp3.write_bytes(b"not an mp3")
         with self.assertRaisesRegex(ValueError, "MP3 final no valido"):
             mp3_metadata(self.mp3)
+
+    def test_pronunciation_markup_renders_both_views_and_rejects_malformed_input(self):
+        text = "Use [[ GitHub | guitjab ]] and [[API|ei pi ai]]."
+        self.assertEqual(render_script_text(text), "Use GitHub and API.")
+        self.assertEqual(render_script_text(text, phonetic=True), "Use guitjab and ei pi ai.")
+        for text in (
+            "[[GitHub]]", "[[GitHub|]]", "[[|guitjab]]", "[[GitHub|guitjab",
+            "GitHub|guitjab]]", "[[GitHub|guitjab|extra]]", "[[ |guitjab]]",
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                render_script_text(text)
 
 
 if __name__ == "__main__":

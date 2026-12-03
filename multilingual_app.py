@@ -21,9 +21,11 @@ from podcast_manifest import (
     build_chapter_manifest,
     chapter_prefix,
     mp3_metadata,
+    parse_question_options,
     positive_version,
     quiz_metadata,
     reference_voice_id,
+    render_script_text,
     request_hash,
     scripts_hash,
     sha256_file,
@@ -70,10 +72,10 @@ PODCAST_BLOCK_TAGS = (
 PODCAST_BLOCK_PATTERN = re.compile(
     rf"\[({'|'.join(PODCAST_BLOCK_TAGS)}|PREGUNTAS|PREGUNTA_[1-9]\d*|"
     r"OPCION_CORRECTA_[1-9]\d*|RESPUESTA_[1-9]\d*|INCORRECTO|CORRECTO|"
-    r"ESPERA_[12]|CONTINUAR|FIN_PREGUNTAS)\]",
+    r"ESPERA_[12]|CONTINUAR|FIN_PREGUNTAS|PREGUNTA\s*:[^\]\r\n]*)\]",
     flags=re.IGNORECASE,
 )
-PODCAST_MIX_VERSION = 6
+PODCAST_MIX_VERSION = 8
 FINAL_JINGLE_FILENAME = "jingle2.wav"
 # {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo-en-slug}.txt
 SCRIPT_NAME_PATTERN = re.compile(
@@ -388,14 +390,54 @@ def parse_podcast_blocks(text: str) -> list[dict[str, str | int]]:
     tag_counts = {}
     for index, match in enumerate(matches):
         tag = match.group(1).upper()
+        question_header = None
+        if re.match(r"PREGUNTA\s*:", tag):
+            question_header = re.fullmatch(
+                r"PREGUNTA\s*:\s*([1-9]\d*)\s+BLOQUE\s*:\s*([1-9]\d*)\s+OPCION_CORRECTA\s*:\s*([A-Z])\s*",
+                tag,
+            )
+            if question_header is None:
+                raise gr.Error("Cabecera no valida: usa [PREGUNTA: N BLOQUE: N OPCION_CORRECTA: A].")
+            tag = f"PREGUNTA_{question_header[1]}"
         content_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         content = text[match.end():content_end].strip()
+        title_tags = list(re.finditer(r"\[TITULO_SECCION\]", content, flags=re.IGNORECASE))
+        title = None
+        if title_tags:
+            if tag != "SECCION" or len(title_tags) != 1 or content[:title_tags[0].start()].strip():
+                raise gr.Error("[TITULO_SECCION] debe aparecer una sola vez al inicio de [SECCION].")
+            lines = content[title_tags[0].end():].lstrip().splitlines()
+            if not lines or not "\n".join(lines[1:]).strip():
+                raise gr.Error("[TITULO_SECCION] requiere un titulo y texto hablado en las lineas siguientes.")
+            title = lines[0].strip()
+            content = "\n".join(lines[1:]).strip()
         tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        try:
+            tagged_options = parse_question_options(content)
+            if tagged_options is not None and not re.fullmatch(r"PREGUNTA_[1-9]\d*", tag):
+                raise ValueError("[OPCION: X] y [FIN_OPCIONES] solo se permiten dentro de una pregunta.")
+            display_text = render_script_text(content)
+            spoken_text = render_script_text(
+                tagged_options[2] if tagged_options is not None else content, phonetic=True,
+            )
+            if title is not None:
+                title = render_script_text(title)
+        except ValueError as error:
+            raise gr.Error(str(error)) from error
         blocks.append({
             "tag": tag,
             "occurrence": tag_counts[tag],
-            "text": content,
+            "text": display_text,
         })
+        if spoken_text != display_text:
+            blocks[-1]["tts_text"] = spoken_text
+        if question_header is not None:
+            blocks[-1]["block_number"] = int(question_header[2])
+            blocks[-1]["correct_option"] = question_header[3]
+        if title is not None:
+            blocks[-1]["title"] = title
+        elif tag in ("SECCION", "FINAL", "NOMBRE_CAPITULO") and content and "[[" in content.splitlines()[0]:
+            blocks[-1]["title"] = display_text.splitlines()[0].strip()
     return blocks
 
 
@@ -738,6 +780,8 @@ def script_block_title(
     for tag in tags:
         for block in tag_blocks:
             if block["tag"] == tag and str(block["text"]).strip():
+                if "title" in block:
+                    return str(block["title"])
                 return clean_title(str(block["text"]).strip().splitlines()[0])
     return fallback
 
@@ -859,7 +903,16 @@ def synthesize_script(
         "occurrence": 1,
         "text": text_input,
     }]
-    block_chunks = [split_text_into_chunks(str(block["text"])) for block in generation_blocks]
+    try:
+        block_chunks = [
+            split_text_into_chunks(
+                str(block["tts_text"]) if "tts_text" in block
+                else render_script_text(str(block["text"]), phonetic=True)
+            )
+            for block in generation_blocks
+        ]
+    except ValueError as error:
+        raise gr.Error(str(error)) from error
     work_items = [
         {
             "block_index": block_index,
@@ -1197,6 +1250,9 @@ def generate_tts_audio(
             raise gr.Error(f"{chapter_name}: falta el titulo en [NOMBRE_CAPITULO].")
         try:
             quiz_entries = quiz_metadata(quiz_blocks)
+            section_count = sum(block["tag"] == "SECCION" for block in theory_blocks)
+            if any("block_order" in entry and entry["block_order"] > section_count for entry in quiz_entries):
+                raise ValueError("Una pregunta hace referencia a un BLOQUE que no existe.")
             chosen_reference = persist_reference_audio(
                 audio_prompt_path_input or default_audio_for_ui(chapter_language)
             )
@@ -1279,6 +1335,7 @@ def generate_tts_audio(
                 entry["start_sec"], entry["end_sec"] = quiz_segments[entry["tag"]]
 
         blocks_metadata = []
+        section_orders = []
         intro_open = False
         segment_index = 0
         if len(segments) != sum(len(blocks) for blocks in script_tag_blocks):
@@ -1295,7 +1352,7 @@ def generate_tts_audio(
                     title = "Intro"
                     intro_open = True
                 else:
-                    title = clean_title(str(tag_block["text"]).splitlines()[0])
+                    title = str(tag_block["title"]) if "title" in tag_block else clean_title(str(tag_block["text"]).splitlines()[0])
                     intro_open = False
                 blocks_metadata.append({
                     "order": len(blocks_metadata) + 1,
@@ -1304,6 +1361,12 @@ def generate_tts_audio(
                     "start_sec": segment[0],
                     "end_sec": segment[1],
                 })
+                if tag_block["tag"] == "SECCION":
+                    section_orders.append(len(blocks_metadata))
+
+        for entry in quiz_entries:
+            if "block_order" in entry:
+                entry["block_order"] = section_orders[entry["block_order"] - 1]
 
         progress(1, desc=f"{prefix}Converting to MP3")
         output_dir.parent.mkdir(parents=True, exist_ok=True)
