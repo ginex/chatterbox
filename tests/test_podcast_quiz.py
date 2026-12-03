@@ -416,6 +416,16 @@ class PodcastQuizTests(unittest.TestCase):
         for excluded in ("[OPCION", "FIN_OPCIONES", "[[", "GitHub", "Skilljar"):
             self.assertNotIn(excluded, "\n".join(texts))
 
+    def test_uppercase_display_normalization_does_not_change_tts_input(self):
+        self.configure_synthesis()
+        script = TAGGED_OPTIONS_SCRIPT.replace("First section", "FIRST SECTION. MORE TEXT.").replace(
+            "Which [[GitHub|guitjab]] service?", "WHICH SERVICE? ANOTHER SENTENCE.",
+        )
+        self.app["synthesize_script"](script, "es", remember_request=False)
+        texts = [call.args[0] for call in self.app["get_or_load_model"].return_value.generate.call_args_list]
+        self.assertEqual(texts[3], "FIRST SECTION. MORE TEXT.")
+        self.assertTrue(texts[7].startswith("WHICH SERVICE? ANOTHER SENTENCE."))
+
     def configure_publisher(self):
         scripts_dir = self.root / "scripts"
         scripts_dir.mkdir()
@@ -521,7 +531,7 @@ class PodcastQuizTests(unittest.TestCase):
         manifest = self.app["load_json"](
             self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
         )
-        self.assertEqual(manifest["title"], "API")
+        self.assertEqual(manifest["title"], "Api")
         self.assertEqual(manifest["blocks"][2]["title"], "Using GitHub")
         questions = [entry for entry in manifest["quiz"] if entry["tag"].startswith("PREGUNTA_")]
         self.assertEqual([question["block_order"] for question in questions], [3, 2])
@@ -570,6 +580,25 @@ class PodcastQuizTests(unittest.TestCase):
         for excluded in ("[OPCION", "FIN_OPCIONES", "R\u00e9ponds maintenant.", "Tu peux r\u00e9pondre.", "guitjab"):
             self.assertNotIn(excluded, serialized)
         podcast_manifest.validate_chapter_manifest(manifest)
+
+    def test_published_manifest_uses_one_initial_capital_for_all_caps_text(self):
+        scripts_dir, script = self.configure_publisher()
+        content = TAGGED_OPTIONS_SCRIPT.replace(
+            "[NOMBRE_CAPITULO] [[API|ei pi ai]]", "[NOMBRE_CAPITULO] CHAPTER 2. INTRODUCTION.",
+        ).replace(
+            "Using [[GitHub|guitjab]]", "SECOND SECTION. MORE TEXT.",
+        ).replace(
+            "Which [[GitHub|guitjab]] service?", "\u00bfQU\u00c9 SERVICIO?\nOTRA FRASE.",
+        )
+        script.write_text(content, encoding="utf-8")
+        self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        manifest = self.app["load_json"](
+            self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
+        )
+        self.assertEqual(manifest["title"], "Chapter 2. introduction")
+        self.assertEqual(manifest["blocks"][2]["title"], "Second section. more text")
+        self.assertEqual(manifest["quiz"][1]["question"], "\u00bfQu\u00e9 servicio?\notra frase.")
+        self.assertIn("CHAPTER 2. INTRODUCTION.", self.app["synthesize_script"].call_args.args[0])
 
     def test_export_failure_keeps_scripts_and_cached_audio_for_retry(self):
         scripts_dir, script = self.configure_publisher()

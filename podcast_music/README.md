@@ -74,6 +74,12 @@ The manifest normalizes question tags to `PREGUNTA_N` and adds:
   `[{"letter": "A", "text": "GitHub"}, {"letter": "B", "text": "Another option"}]`.
 
 All display text uses original spellings, not phonetic transcriptions.
+When a chapter title, block title or question is entirely uppercase, the
+published manifest lowercases it and capitalizes only its first letter,
+ignoring leading punctuation or numbers. This applies to the whole field,
+not to each sentence. Mixed-case text, alternatives, explanations and the
+text sent to TTS are unchanged. The publication fingerprint includes the
+manifest text-normalization revision; already published versions are immutable.
 Legacy `[PREGUNTA_N]` plus `[OPCION_CORRECTA_N]` scripts remain supported
 with their previous manifest format.
 

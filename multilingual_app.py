@@ -21,6 +21,7 @@ from podcast_manifest import (
     build_chapter_manifest,
     chapter_prefix,
     mp3_metadata,
+    normalize_manifest_text,
     parse_question_options,
     positive_version,
     quiz_metadata,
@@ -767,9 +768,7 @@ def humanize_slug(slug: str) -> str:
 
 def clean_title(text: str) -> str:
     text = text.strip().rstrip(".").strip()
-    if text.isupper():
-        text = ". ".join(sentence[:1].upper() + sentence[1:] for sentence in text.lower().split(". "))
-    return text
+    return normalize_manifest_text(text)
 
 
 def script_block_title(
@@ -1277,6 +1276,7 @@ def generate_tts_audio(
             fingerprint = request_hash({
                 **generation_config,
                 "schema_version": 1,
+                "manifest_text_version": 1,
                 "exaggeration": float(exaggeration_input),
                 "temperature": float(temperature_input),
                 "seed": int(seed_num_input),

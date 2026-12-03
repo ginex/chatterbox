@@ -84,6 +84,16 @@ def render_script_text(text: str, *, phonetic: bool = False) -> str:
     return rendered
 
 
+def normalize_manifest_text(text: str) -> str:
+    if not text.isupper():
+        return text
+    lowered = text.lower()
+    for index, character in enumerate(lowered):
+        if character.isalpha():
+            return lowered[:index] + character.upper() + lowered[index + 1:]
+    return lowered
+
+
 def parse_question_options(text: str) -> tuple[str, list[dict[str, str]], str] | None:
     pattern = re.compile(r"\[(OPCION\b[^\]\r\n]*|FIN_OPCIONES\b[^\]\r\n]*)\]", re.IGNORECASE)
     matches = list(pattern.finditer(text))
@@ -347,10 +357,17 @@ def build_chapter_manifest(
         "podcast": podcast,
         "language": language,
         "chapter": chapter,
-        "title": title,
+        "title": normalize_manifest_text(title),
         "audio": {"r2_key": f"{prefix}/ch{chapter:02d}.mp3", **mp3_metadata(mp3_path)},
-        "blocks": sorted(blocks, key=lambda block: block["order"]),
-        "quiz": quiz,
+        "blocks": [
+            {**block, "title": normalize_manifest_text(block["title"])}
+            for block in sorted(blocks, key=lambda block: block["order"])
+        ],
+        "quiz": [
+            {**entry, "question": normalize_manifest_text(entry["question"])}
+            if "question" in entry else dict(entry)
+            for entry in quiz
+        ],
         "generated": {**generated, "date": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")},
     }
     validate_chapter_manifest(manifest)

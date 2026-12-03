@@ -84,6 +84,41 @@ class ChapterManifestTests(unittest.TestCase):
         self.assertEqual(manifest["quiz"][2]["correct_option"], "B")
         self.assertTrue(manifest["generated"]["date"].endswith("Z"))
 
+    def test_manifest_normalizes_only_all_caps_titles_and_questions(self):
+        for title, question, expected_title, expected_question in (
+            ("CHAPTER 2. THE LOOP.", "\u00bfQU\u00c9 SERVICIO?\nOTRA FRASE.",
+             "Chapter 2. the loop.", "\u00bfQu\u00e9 servicio?\notra frase."),
+            ("Using GitHub and API.", "\u00bfQu\u00e9 ofrece GitHub?",
+             "Using GitHub and API.", "\u00bfQu\u00e9 ofrece GitHub?"),
+        ):
+            blocks = copy.deepcopy(self.blocks)
+            blocks[0]["title"] = title
+            blocks[1]["title"] = "2. \u00c9TAPE FINALE."
+            quiz_blocks = [
+                copy.deepcopy(block) for block in self.quiz_blocks
+                if block["tag"] != "OPCION_CORRECTA_1"
+            ]
+            quiz_blocks[1].update(
+                text=f"{question}\nA. FIRST.\nB. SECOND.",
+                correct_option="B", block_number=2,
+            )
+            quiz_blocks[2]["text"] = "THE EXPLANATION."
+            quiz = quiz_metadata(quiz_blocks)
+            quiz[1].update(start_sec=0.8, end_sec=1.0)
+            manifest = build_chapter_manifest(
+                podcast="demo", language="fr", chapter=2, version=3, title=title,
+                mp3_path=self.mp3, blocks=blocks, quiz=quiz, generated=self.generated,
+            )
+            with self.subTest(title=title):
+                self.assertEqual(manifest["title"], expected_title)
+                self.assertEqual(manifest["blocks"][0]["title"], expected_title)
+                self.assertEqual(manifest["blocks"][1]["title"], "2. \u00c9tape finale.")
+                self.assertEqual(manifest["quiz"][1]["question"], expected_question)
+                self.assertEqual(manifest["quiz"][1]["explanation"], "THE EXPLANATION.")
+                self.assertEqual(manifest["quiz"][1]["option_letters"][0]["text"], "FIRST.")
+                self.assertEqual(manifest["quiz"][1]["correct_option"], "B")
+                self.assertEqual(quiz[1]["question"], question)
+
     def test_invalid_times_overlaps_and_orders_are_rejected_but_gaps_are_valid(self):
         valid = self.build()
         validate_chapter_manifest(valid)
