@@ -77,7 +77,7 @@ PODCAST_BLOCK_PATTERN = re.compile(
     r"ESPERA_[12]|CONTINUAR|FIN_PREGUNTAS|PREGUNTA\s*:[^\]\r\n]*)\]",
     flags=re.IGNORECASE,
 )
-PODCAST_MIX_VERSION = 9
+PODCAST_MIX_VERSION = 10
 FINAL_JINGLE_FILENAME = "jingle2.wav"
 # {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo-en-slug}.txt
 SCRIPT_NAME_PATTERN = re.compile(
@@ -521,6 +521,10 @@ def required_podcast_assets(blocks: list[dict[str, str | int]]) -> set[str]:
     )
     if blocks and blocks[-1]["tag"] == "FINAL":
         assets.add(FINAL_JINGLE_FILENAME)
+    if any(block["tag"] == "PREGUNTAS" for block in blocks):
+        assets.add("background_music_quiz.wav")
+        # The closing jingle precedes the quiz rather than ending the block list.
+        assets.add(FINAL_JINGLE_FILENAME)
     return assets
 
 
@@ -664,8 +668,18 @@ def mix_podcast_blocks(
         mixed_parts.append(closing_jingle)
         block_ranges[-1] = (block_ranges[-1][0], cursor + closing_jingle.shape[-1])
 
+    mixed_audio = torch.cat(mixed_parts, dim=-1)
+    quiz_index = next((index for index, block in enumerate(blocks) if block["tag"] == "PREGUNTAS"), None)
+    if quiz_index is not None:
+        start = block_ranges[quiz_index][0]
+        end = block_ranges[-1][1]
+        music = load_audio(PODCAST_MUSIC_DIR / "background_music_quiz.wav", sample_rate)
+        mixed_audio[..., start:end] = mix_voice_with_ducked_music(
+            mixed_audio[..., start:end], music, sample_rate,
+        )
+
     temporary_output_path = output_path.with_suffix(".tmp.wav")
-    ta.save(str(temporary_output_path), torch.cat(mixed_parts, dim=-1), sample_rate)
+    ta.save(str(temporary_output_path), mixed_audio, sample_rate)
     temporary_output_path.replace(output_path)
     return block_ranges
 
@@ -928,7 +942,7 @@ def synthesize_script(
     if not work_items:
         raise gr.Error("Enter some text to synthesize.")
 
-    required_assets = required_podcast_assets(theory_blocks)
+    required_assets = required_podcast_assets(podcast_blocks)
     missing_assets = sorted(
         filename
         for filename in required_assets
@@ -1263,8 +1277,9 @@ def generate_tts_audio(
             model_filename = t3_model_filename(chapter_language)
             if not model_filename:
                 raise ValueError("Falta el modelo TTS configurado.")
+            required_assets = required_podcast_assets(theory_blocks + quiz_blocks)
             missing_assets = [
-                filename for filename in sorted(required_podcast_assets(theory_blocks))
+                filename for filename in sorted(required_assets)
                 if not (PODCAST_MUSIC_DIR / filename).is_file()
             ]
             if missing_assets:
@@ -1289,7 +1304,7 @@ def generate_tts_audio(
                 "bitrate_kbps": MP3_BITRATE_KBPS,
                 "music": {
                     filename: sha256_file(PODCAST_MUSIC_DIR / filename)
-                    for filename in sorted(required_podcast_assets(theory_blocks))
+                    for filename in sorted(required_assets)
                 },
             })
         except ValueError as error:

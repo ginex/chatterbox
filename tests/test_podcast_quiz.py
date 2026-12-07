@@ -28,7 +28,8 @@ def load_audio_helpers():
     functions = {
         "parse_podcast_blocks", "split_podcast_blocks", "podcast_block_filename",
         "podcast_background_filename", "podcast_transition_filename",
-        "required_podcast_assets", "mix_podcast_blocks",
+        "required_podcast_assets", "as_stereo", "loop_audio",
+        "mix_voice_with_ducked_music", "mix_podcast_blocks",
         "synthesize_script", "generate_tts_audio", "list_script_files",
         "parse_script_name", "group_chapter_scripts", "read_script_file",
         "humanize_slug", "clean_title", "script_block_title", "move_to_processed",
@@ -322,6 +323,12 @@ class PodcastQuizTests(unittest.TestCase):
                 self.values = values
                 self.shape = (2, len(values))
 
+            def __getitem__(self, key):
+                return Audio(self.values[key[-1]])
+
+            def __setitem__(self, key, value):
+                self.values[key[-1]] = value.values
+
         blocks = self.app["parse_podcast_blocks"](
             "[FINAL] Bye [PREGUNTAS] Intro "
             "[PREGUNTA: 1 BLOQUE: 1 OPCION_CORRECTA: A] Q1 "
@@ -334,6 +341,7 @@ class PodcastQuizTests(unittest.TestCase):
             f"{index}.wav": Audio([index + 1] * 2) for index in range(len(blocks))
         }
         audio_by_name["jingle2.wav"] = Audio([9] * 3)
+        audio_by_name["background_music_quiz.wav"] = Audio([8])
         saved = {}
         self.app.update({
             "PODCAST_MUSIC_DIR": self.root,
@@ -341,6 +349,7 @@ class PodcastQuizTests(unittest.TestCase):
             "load_audio": lambda path, sr: audio_by_name[path.name],
             "podcast_background_filename": lambda block: None,
             "podcast_transition_filename": lambda current, next_block: None,
+            "mix_voice_with_ducked_music": lambda voice, music, sr: voice,
             "torch": SimpleNamespace(
                 zeros=lambda channels, count: Audio([0] * count),
                 cat=lambda parts, dim: Audio([sample for part in parts for sample in part.values]),
@@ -361,6 +370,61 @@ class PodcastQuizTests(unittest.TestCase):
             self.assertEqual(answer_start - end, 20)
             self.assertEqual(samples[end:answer_start], [0] * 20)
 
+    def test_quiz_music_is_continuous_across_questions_and_waits(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is required for the audio mixer test")
+        blocks = self.app["parse_podcast_blocks"](
+            "[FINAL] Bye [PREGUNTAS] Intro "
+            "[PREGUNTA: 1 BLOQUE: 1 OPCION_CORRECTA: A] Q1 "
+            "[OPCION: A] One. [OPCION: B] Two. [RESPUESTA_1] A1 "
+            "[PREGUNTA: 2 BLOQUE: 1 OPCION_CORRECTA: B] Q2 "
+            "[OPCION: A] One. [OPCION: B] Two. [RESPUESTA_2] A2 [FIN_PREGUNTAS] End"
+        )
+        music = torch.tensor([[0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07]])
+        audio_by_name = {
+            f"{index}.wav": torch.full((1, 4), 0.1) for index in range(len(blocks))
+        }
+        audio_by_name["jingle2.wav"] = torch.full((1, 3), 0.2)
+        audio_by_name["background_music_quiz.wav"] = music
+        saved = {}
+        mix = self.app["mix_voice_with_ducked_music"]
+        self.app.update({
+            "PODCAST_MUSIC_DIR": self.root,
+            "torch": torch,
+            "load_audio": lambda path, sr: audio_by_name[path.name],
+            "podcast_background_filename": lambda block: None,
+            "mix_voice_with_ducked_music": Mock(side_effect=mix),
+            "ta": SimpleNamespace(save=lambda path, audio, sr: (saved.update(audio=audio), Path(path).touch())),
+        })
+        ranges = self.app["mix_podcast_blocks"](
+            blocks, [self.root / f"{index}.wav" for index in range(len(blocks))],
+            self.root / "combined.wav", 10,
+        )
+        self.assertEqual(ranges[0], (0, 7))
+        self.assertTrue(torch.equal(saved["audio"][0, :7], torch.tensor([0.1] * 4 + [0.2] * 3)))
+        self.assertEqual(self.app["mix_voice_with_ducked_music"].call_count, 1)
+        self.assertIs(self.app["mix_voice_with_ducked_music"].call_args.args[1], music)
+        quiz_start = ranges[1][0]
+        for question_index in (2, 4):
+            _, end = ranges[question_index]
+            answer_start, _ = ranges[question_index + 1]
+            self.assertEqual(answer_start - end, 50)
+            for offset in range(25, 30):
+                position = end + offset
+                expected = music[0, (position - quiz_start) % music.shape[-1]] * 0.32
+                self.assertAlmostEqual(saved["audio"][0, position].item(), expected.item(), delta=0.001)
+
+    def test_quiz_music_is_required_only_for_quiz(self):
+        required = self.app["required_podcast_assets"]
+        blocks = self.app["parse_podcast_blocks"](SCRIPT)
+        assets = required(blocks)
+        self.assertIn("background_music_quiz.wav", assets)
+        self.assertIn("jingle2.wav", assets)
+        theory, _ = self.app["split_podcast_blocks"](blocks)
+        self.assertNotIn("background_music_quiz.wav", required(theory))
+
     def configure_synthesis(self):
         self.app.update({
             "CACHE_DIR": self.root,
@@ -379,6 +443,28 @@ class PodcastQuizTests(unittest.TestCase):
             return [(index, index + 1) for index in range(len(blocks))]
 
         self.app["mix_podcast_blocks"] = Mock(side_effect=mix)
+
+    def test_synthesis_requires_and_hashes_quiz_music(self):
+        required = self.app["required_podcast_assets"]
+        self.configure_synthesis()
+        self.app["required_podcast_assets"] = required
+        self.app["PODCAST_MUSIC_DIR"] = self.root
+        for name in required(self.app["parse_podcast_blocks"](SCRIPT)) - {"background_music_quiz.wav"}:
+            (self.root / name).write_bytes(b"music")
+        synthesize = self.app["synthesize_script"]
+        with self.assertRaisesRegex(ValueError, "background_music_quiz.wav"):
+            synthesize(SCRIPT, "es", remember_request=False)
+        self.app["get_or_load_model"].return_value.generate.assert_not_called()
+        music = self.root / "background_music_quiz.wav"
+        music.write_bytes(b"first")
+        first = synthesize(SCRIPT, "es", remember_request=False)
+        first_manifest = self.app["load_json"](first.parent / "manifest.json")
+        self.assertEqual(first_manifest["music_assets"][music.name], hashlib.sha256(b"first").hexdigest())
+        music.write_bytes(b"second")
+        second = synthesize(SCRIPT, "es", remember_request=False)
+        self.assertNotEqual(first, second)
+        second_manifest = self.app["load_json"](second.parent / "manifest.json")
+        self.assertEqual(second_manifest["music_assets"][music.name], hashlib.sha256(b"second").hexdigest())
 
     def test_synthesis_mixes_quiz_without_speaking_correct_options(self):
         self.configure_synthesis()
@@ -540,6 +626,27 @@ class PodcastQuizTests(unittest.TestCase):
         self.assertEqual(self.app["synthesize_script"].call_count, 2)
         self.assertTrue((chapter_dir.parent / "v2" / "ch01.mp3").is_file())
         self.assertFalse((chapter_dir / "ch01.mp3").exists())
+
+    def test_publisher_requires_quiz_music_and_detects_changes(self):
+        required = self.app["required_podcast_assets"]
+        scripts_dir, script = self.configure_publisher()
+        self.app["required_podcast_assets"] = required
+        self.app["PODCAST_MUSIC_DIR"] = self.root
+        for name in required(self.app["parse_podcast_blocks"](SCRIPT)) - {"background_music_quiz.wav"}:
+            (self.root / name).write_bytes(b"music")
+        publish = self.app["generate_tts_audio"]
+        with self.assertRaisesRegex(ValueError, "background_music_quiz.wav"):
+            publish("", str(scripts_dir), None, "es")
+        self.app["synthesize_script"].assert_not_called()
+        music = self.root / "background_music_quiz.wav"
+        music.write_bytes(b"first")
+        publish("", str(scripts_dir), None, "es")
+        processed = scripts_dir / "processed" / "demo" / "es" / "ch01" / "v1" / script.name
+        processed.replace(script)
+        music.write_bytes(b"second")
+        with self.assertRaisesRegex(ValueError, "otra configuracion"):
+            publish("", str(scripts_dir), None, "es")
+        self.assertEqual(self.app["synthesize_script"].call_count, 1)
 
     def test_publisher_uses_exact_section_title_without_changing_timings(self):
         scripts_dir, script = self.configure_publisher()

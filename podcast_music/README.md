@@ -10,13 +10,14 @@ Place these WAV files in this directory:
 - `background_music_3.wav`
 - `background_music_4.wav`
 - `final_music.wav`
+- `background_music_quiz.wav` (required only for chapters with a quiz)
 
 Files may use any sample rate and may be mono or stereo. The mixer converts them
 to the model sample rate, preserves stereo files, and duplicates mono files across
 both channels. The generated mono voice is centered in the stereo podcast mix.
 
 The final 2 seconds of each jingle overlap the beginning of the following spoken
-block. Background and final music do not overlap when changing between blocks.
+block. Theory background and final music do not overlap when changing between blocks.
 After the text of `[FINAL]`, `jingle2.wav` plays again in full, without overlap,
 to close the theory audio. Its duration is included in the final block's timing.
 
@@ -29,10 +30,13 @@ are positive integers and need not be consecutive. Each tag must be unique
 within a chapter and contain text. Header metadata is never synthesized.
 
 Directory generation keeps `publish/{podcast}/{idioma}/ch{NN}/v{N}/ch{NN}.mp3`
-for the entire chapter: theory, closing jingle, and quiz speech. Quiz speech has
-no background music or jingles. The chapter JSON lists quiz tags and answer
-metadata under `quiz`, without separate audio keys. Each question entry has
-`start_sec` and `end_sec` measured in the chapter audio.
+for the entire chapter: theory, closing jingle, and quiz speech. From
+`[PREGUNTAS]` through `[FIN_PREGUNTAS]`, `background_music_quiz.wav` plays
+continuously underneath the voice and the pauses between questions and answers.
+It loops if necessary, with volume ducked for speech and a fade-out at the end.
+There are no quiz jingles. The chapter JSON lists quiz tags and answer metadata
+under `quiz`, without separate audio keys. Each question entry has `start_sec`
+and `end_sec` measured in the chapter audio.
 
 Questions should delimit alternatives with unique single-letter `[OPCION: X]`
 markers. Each marker closes the preceding alternative; a single `[FIN_OPCIONES]`
@@ -94,10 +98,11 @@ malformed annotations are rejected. This also applies to plain text input.
 `[TITULO_SECCION]` is no longer needed: section titles come from the first
 spoken line, using original spellings. Legacy title markers remain supported.
 
-Exactly five seconds of silence are inserted between the end of each question
-and its explanation, after any closing spoken prompt. The question's `end_sec` marks the end of the question
-audio, before the silence. Write explanations that identify and explain the
-correct answer without assuming success or failure.
+Exactly five seconds without speech are inserted between the end of each question
+and its explanation, after any closing spoken prompt; the quiz music continues
+during this wait. The question's `end_sec` marks the end of the question speech,
+before the wait. Write explanations that identify and explain the correct answer
+without assuming success or failure.
 
 In text-input mode the entire chapter is returned as one WAV for preview and
 one MP3.
