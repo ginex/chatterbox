@@ -65,6 +65,7 @@ PODCAST_MUSIC_DIR.mkdir(exist_ok=True)
 
 PODCAST_BLOCK_TAGS = (
     "NOMBRE_PODCAST",
+    "NUMERO_CAPITULO",
     "NOMBRE_CAPITULO",
     "INTRO_CAPITULO",
     "SECCION",
@@ -76,7 +77,7 @@ PODCAST_BLOCK_PATTERN = re.compile(
     r"ESPERA_[12]|CONTINUAR|FIN_PREGUNTAS|PREGUNTA\s*:[^\]\r\n]*)\]",
     flags=re.IGNORECASE,
 )
-PODCAST_MIX_VERSION = 8
+PODCAST_MIX_VERSION = 9
 FINAL_JINGLE_FILENAME = "jingle2.wav"
 # {podcast}__{idioma}__c{NN}[-b{NN}]__{titulo-en-slug}.txt
 SCRIPT_NAME_PATTERN = re.compile(
@@ -84,7 +85,7 @@ SCRIPT_NAME_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 PROCESSED_SCRIPTS_DIRNAME = "processed"
-INTRO_TAGS = ("NOMBRE_PODCAST", "NOMBRE_CAPITULO", "INTRO_CAPITULO")
+INTRO_TAGS = ("NOMBRE_PODCAST", "NUMERO_CAPITULO", "NOMBRE_CAPITULO", "INTRO_CAPITULO")
 MP3_BITRATE_KBPS = 192
 VOICE_TARGET_DBFS = -20.0
 
@@ -493,7 +494,10 @@ def podcast_transition_filename(
     next_block: dict[str, str | int],
 ) -> str | None:
     transition = (current_block["tag"], next_block["tag"])
-    if transition == ("NOMBRE_PODCAST", "NOMBRE_CAPITULO"):
+    if transition in (
+        ("NOMBRE_PODCAST", "NUMERO_CAPITULO"),
+        ("NOMBRE_PODCAST", "NOMBRE_CAPITULO"),
+    ):
         return "jingle1.wav"
     if transition == ("NOMBRE_CAPITULO", "INTRO_CAPITULO"):
         return "jingle2.wav"
@@ -1345,7 +1349,7 @@ def generate_tts_audio(
             segment_index += len(tag_blocks)
             for tag_block, segment in zip(tag_blocks, file_segments):
                 if tag_block["tag"] in INTRO_TAGS:
-                    # Podcast title, chapter title and chapter intro form one intro block.
+                    # The opening tags form one intro block.
                     if blocks_metadata and intro_open:
                         blocks_metadata[-1]["end_sec"] = segment[1]
                         continue

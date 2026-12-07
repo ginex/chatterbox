@@ -119,6 +119,22 @@ the actual configured checkpoint filename. Missing reference, model or
 `[NOMBRE_CAPITULO]` title is an error, not a slug-derived fallback. No podcast
 title, description, cover or publication status is inferred.
 
+For new scripts, place the optional spoken chapter number before the chapter
+name:
+
+```text
+[NUMERO_CAPITULO] Chapitre 2.
+[NOMBRE_CAPITULO] Architecture agentique
+```
+
+Both texts are spoken, but the manifest's `title` comes only from
+`NOMBRE_CAPITULO`; `chapter` already holds the number. Older scripts without
+`NUMERO_CAPITULO` remain supported, and their title is still taken as written.
+The first jingle precedes the chapter number when present; no jingle separates
+the number and name. The configured silence between theory tags still applies.
+The mix version has changed, so existing publications cannot be reused under the
+same version with the new configuration; choose a new publication version.
+
 ### Timing and gaps
 
 The old mixer had no fixed silence between tagged blocks: transitions used
@@ -133,8 +149,8 @@ Jingle-only intervals remain variable. Silence is quantized to the nearest
 sample. A value of `0` preserves the old transition behavior.
 
 Each theory section after the introduction gets its own manifest block. The
-podcast title, chapter title and chapter intro tags (`NOMBRE_PODCAST`,
-`NOMBRE_CAPITULO`, `INTRO_CAPITULO`) form a **single block titled `Intro`**
+podcast title, chapter number, chapter title and chapter intro tags (`NOMBRE_PODCAST`,
+`NUMERO_CAPITULO`, `NOMBRE_CAPITULO`, `INTRO_CAPITULO`) form a **single block titled `Intro`**
 spanning from the start of the first to the end of the last. Blocks have
 consecutive orders starting at `1`: Intro, block 1, block 2, and so on. `script` is the source basename. Sample
 offsets come from the finished mix after inserting silence, crossfading jingles,

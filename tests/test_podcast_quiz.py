@@ -134,6 +134,28 @@ class PodcastQuizTests(unittest.TestCase):
         legacy = self.app["parse_podcast_blocks"](SCRIPT.split("[PREGUNTAS]")[0])
         self.assertEqual(self.app["split_podcast_blocks"](legacy), (legacy, []))
 
+    def test_chapter_number_has_expected_intro_transitions(self):
+        script = SCRIPT.replace(
+            "[NOMBRE_CAPITULO] Chapter",
+            "[NUMERO_CAPITULO] Chapitre 2.\n[NOMBRE_CAPITULO] Architecture agentique",
+        )
+        blocks = self.app["parse_podcast_blocks"](script)
+        theory, _ = self.app["split_podcast_blocks"](blocks)
+        self.assertEqual(
+            [(block["tag"], block["text"]) for block in theory[:3]],
+            [
+                ("NOMBRE_PODCAST", "Podcast"),
+                ("NUMERO_CAPITULO", "Chapitre 2."),
+                ("NOMBRE_CAPITULO", "Architecture agentique"),
+            ],
+        )
+        transition = self.app["podcast_transition_filename"]
+        self.assertEqual(transition(theory[0], theory[1]), "jingle1.wav")
+        self.assertIsNone(transition(theory[1], theory[2]))
+        self.assertEqual(transition(theory[2], theory[3]), "jingle2.wav")
+        legacy = self.app["parse_podcast_blocks"](SCRIPT)
+        self.assertEqual(transition(legacy[0], legacy[1]), "jingle1.wav")
+
     def test_ambiguous_quiz_layouts_raise_explicit_errors(self):
         for script in (
             "[SECCION] Theory [PREGUNTAS] Quiz",
@@ -398,6 +420,17 @@ class PodcastQuizTests(unittest.TestCase):
         mixed = self.app["mix_podcast_blocks"].call_args.args[0]
         self.assertEqual([block["tag"] for block in mixed][7:9], ["PREGUNTA_1", "RESPUESTA_1"])
 
+    def test_synthesis_speaks_chapter_number_and_title_without_tags(self):
+        self.configure_synthesis()
+        script = SCRIPT.replace(
+            "[NOMBRE_CAPITULO] Chapter",
+            "[NUMERO_CAPITULO] Chapitre 2.\n[NOMBRE_CAPITULO] [[API|ei pi ai]]",
+        )
+        self.app["synthesize_script"](script, "es", remember_request=False)
+        texts = [call.args[0] for call in self.app["get_or_load_model"].return_value.generate.call_args_list]
+        self.assertEqual(texts[:3], ["Podcast", "Chapitre 2.", "ei pi ai"])
+        self.assertNotIn("[NUMERO_CAPITULO]", "\n".join(texts))
+
     def test_plain_text_input_uses_phonetic_pronunciation(self):
         self.configure_synthesis()
         self.app["synthesize_script"]("Use [[GitHub|guitjab]].", "es", remember_request=False)
@@ -519,6 +552,23 @@ class PodcastQuizTests(unittest.TestCase):
         section = manifest["blocks"][1]
         self.assertEqual(section["title"], SECTION_TITLE)
         self.assertEqual((section["start_sec"], section["end_sec"]), (30, 40))
+
+    def test_publisher_uses_only_chapter_name_and_groups_number_into_intro(self):
+        scripts_dir, script = self.configure_publisher()
+        script.write_text(SCRIPT.replace(
+            "[NOMBRE_CAPITULO] Chapter",
+            "[NUMERO_CAPITULO] Chapitre 2.\n[NOMBRE_CAPITULO] Architecture agentique",
+        ), encoding="utf-8")
+        self.app["generate_tts_audio"]("", str(scripts_dir), None, "es")
+        manifest = self.app["load_json"](
+            self.app["PUBLISH_DIR"] / "demo" / "es" / "ch01" / "v1" / "ch01.json",
+        )
+        self.assertEqual(manifest["title"], "Architecture agentique")
+        self.assertEqual([block["title"] for block in manifest["blocks"]], ["Intro", "Theory", "Goodbye"])
+        self.assertEqual(
+            (manifest["blocks"][0]["start_sec"], manifest["blocks"][0]["end_sec"]), (0, 40),
+        )
+        self.assertEqual(manifest["blocks"][1]["start_sec"], 40)
 
     def test_new_question_manifest_uses_original_text_and_actual_block_orders(self):
         scripts_dir, script = self.configure_publisher()
